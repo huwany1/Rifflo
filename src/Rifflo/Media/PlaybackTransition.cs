@@ -5,6 +5,7 @@ namespace Rifflo.Media;
 internal sealed class PlaybackTransition
 {
     private static readonly TimeSpan Duration = TimeSpan.FromMilliseconds(TrackState.TransitionMilliseconds);
+    private long? _pausedAt;
 
     internal TrackState Current { get; private set; } = TrackState.Empty;
     internal long Generation { get; private set; }
@@ -21,6 +22,8 @@ internal sealed class PlaybackTransition
             if (!previous.IsTransition)
                 Generation++;
 
+            // Keep the transition deadline fixed, but measure the desktop pause tail from the first Paused sample.
+            _pausedAt = next.State == PlayState.Paused ? _pausedAt ?? observedAt : null;
             next = next with
             {
                 IsTransition = true,
@@ -32,6 +35,7 @@ internal sealed class PlaybackTransition
         }
         else
         {
+            _pausedAt = null;
             if (next.State is PlayState.None or PlayState.Stopped or PlayState.Changing or PlayState.Closed)
                 next = next with { Title = "", Artist = "" };
             else if (next.State == PlayState.Paused && !next.HasTitle && next.IsSameSession(previous))
@@ -55,12 +59,15 @@ internal sealed class PlaybackTransition
         if (!Current.IsTransition || (expectedGeneration.HasValue && expectedGeneration != Generation) || Remaining(now) > TimeSpan.Zero)
             return null;
 
-        Current = Current with { IsTransition = false, AudioEligible = false, Title = "", Artist = "", ObservedAt = now };
+        Current = _pausedAt is { } pausedAt
+            ? Current with { IsTransition = false, AudioEligible = false, ObservedAt = pausedAt }
+            : Current with { IsTransition = false, AudioEligible = false, Title = "", Artist = "", ObservedAt = now };
+        _pausedAt = null;
         return Current;
     }
 
     internal TimeSpan Remaining(long now) => Duration - Stopwatch.GetElapsedTime(Current.ObservedAt, now);
 
     private static bool IsTemporary(PlayState state, bool hasTitle) =>
-        state is PlayState.Stopped or PlayState.Changing || (state == PlayState.Playing && !hasTitle);
+        state is PlayState.Stopped or PlayState.Changing or PlayState.Paused || (state == PlayState.Playing && !hasTitle);
 }

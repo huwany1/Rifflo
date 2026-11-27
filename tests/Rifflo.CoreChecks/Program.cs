@@ -517,8 +517,8 @@ static void CheckBroadcastCaptureSettings()
     {
         var store = new SettingsStore(path);
         var fresh = store.Load();
-        Require(!fresh.BroadcastCaptureEnabled && fresh.LiveCaptureEnabled,
-            "A new profile starts with broadcast capture off and live spectrum capture on.");
+        Require(!fresh.BroadcastCaptureEnabled && fresh.LiveCaptureEnabled && fresh.BroadcastBackground == BroadcastBackground.Transparent,
+            "A new profile starts with broadcast output off, transparent output, and live spectrum capture on.");
 
         const string legacy = """
             {
@@ -540,12 +540,26 @@ static void CheckBroadcastCaptureSettings()
         Require(store.Load() == savedPreferences,
             "A profile written before broadcast capture keeps its position, lock, topmost, layout, colors, frame rate and player.");
 
+        var previousVersion = legacy.TrimEnd()[..^1] + ", \"broadcastCaptureEnabled\": true }";
+        File.WriteAllText(path, previousVersion);
+        var migrated = savedPreferences with { BroadcastCaptureEnabled = true };
+        Require(store.Load() == migrated, "An enabled broadcast in 0.1.2 stays enabled and defaults to transparent output.");
+        foreach (var invalidBackground in new[] { "99", "{}", "null" })
+        {
+            File.WriteAllText(path, previousVersion[..^1] + $", \"broadcastBackground\": {invalidBackground} }}");
+            Require(store.Load() == migrated, "An invalid broadcast background preserves broadcast and existing preferences.");
+        }
+
         foreach (var broadcastEnabled in new[] { true, false })
         foreach (var liveEnabled in new[] { false, true })
+        foreach (var background in Enum.GetValues<BroadcastBackground>())
         {
-            var expected = savedPreferences with { BroadcastCaptureEnabled = broadcastEnabled, LiveCaptureEnabled = liveEnabled };
+            var expected = savedPreferences with
+            {
+                BroadcastCaptureEnabled = broadcastEnabled, LiveCaptureEnabled = liveEnabled, BroadcastBackground = background
+            };
             Require(store.Save(expected) && new SettingsStore(path).Load() == expected,
-                $"Broadcast capture {broadcastEnabled} and live spectrum {liveEnabled} must survive reload independently.");
+                $"Broadcast output {broadcastEnabled}, live spectrum {liveEnabled}, and background {background} survive reload independently.");
         }
     }
     finally

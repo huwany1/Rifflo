@@ -20,7 +20,27 @@ internal static class Program
             RenderingSmoke.Run(args[1] == "software");
             return;
         }
-        Require(args.Length == 0, "Usage: Rifflo.OverlayChecks [--rendering-smoke default|software]");
+        if (args is ["--broadcast-identity"])
+        {
+            BroadcastCaptureWindowChecks.WriteIdentity();
+            return;
+        }
+        if (args is ["--broadcast-rendering"])
+        {
+            BroadcastRenderingChecks.Run();
+            return;
+        }
+        if (args is ["--broadcast-chroma-frames", var directory])
+        {
+            BroadcastRenderingChecks.CaptureChromaFrames(directory);
+            return;
+        }
+        if (args is ["--broadcast-release-chroma-frames", var assembly, var releaseDirectory])
+        {
+            BroadcastRenderingChecks.CapturePublishedChromaFrames(assembly, releaseDirectory);
+            return;
+        }
+        Require(args.Length == 0, "Usage: Rifflo.OverlayChecks [--rendering-smoke default|software | --broadcast-rendering]");
 
         CheckFrameCadence();
         CheckIdleClock();
@@ -37,6 +57,7 @@ internal static class Program
         CheckSpectrumSettings();
         PlaybackTransitionChecks.Run();
         BroadcastCaptureWindowChecks.Run();
+        BroadcastRenderingChecks.CheckChromaMatte();
         Console.WriteLine("OverlayChecks passed: 144 Hz cadence, stalled frames, switch continuity, idle scheduling, marquee timing and subpixel rendering, text, layout, spectrum modes, preset rendering and fade, and settings migration.");
     }
 

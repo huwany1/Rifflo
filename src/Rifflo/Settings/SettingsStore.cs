@@ -79,6 +79,7 @@ internal sealed class MonitorIdSettingConverter() : CompatibleSettingConverter<s
 internal sealed class PositionLockedSettingConverter() : CompatibleSettingConverter<bool>(AppSettings.Defaults.PositionLocked);
 internal sealed class LiveCaptureEnabledSettingConverter() : CompatibleSettingConverter<bool>(AppSettings.Defaults.LiveCaptureEnabled);
 internal sealed class BroadcastCaptureEnabledSettingConverter() : CompatibleSettingConverter<bool>(AppSettings.Defaults.BroadcastCaptureEnabled);
+internal sealed class BroadcastBackgroundSettingConverter() : CompatibleSettingConverter<BroadcastBackground>(AppSettings.Defaults.BroadcastBackground);
 
 internal sealed class AnimationFrameRateSettingConverter : JsonConverter<int>
 {

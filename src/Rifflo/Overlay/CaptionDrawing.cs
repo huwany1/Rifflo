@@ -70,13 +70,18 @@ internal sealed record CaptionDrawing(DrawingGroup Drawing, double Width, double
             return reference;
 
         // Keep the established viewport and scroll endpoint for either set of glyph metrics.
+        return ScaleTo(reference.Width, reference.Height);
+    }
+
+    internal CaptionDrawing ScaleTo(double width, double height)
+    {
         var drawing = new DrawingGroup
         {
-            Transform = new ScaleTransform(reference.Width / Width, reference.Height / Height)
+            Transform = new ScaleTransform(width / Width, height / Height)
         };
         drawing.Children.Add(Drawing);
         drawing.Freeze();
-        return reference with { Drawing = drawing };
+        return new CaptionDrawing(drawing, width, height);
     }
 
     private static int GetChunkLength(ReadOnlySpan<char> value)

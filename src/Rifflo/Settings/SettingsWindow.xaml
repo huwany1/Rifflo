@@ -75,9 +75,20 @@
                 <Border Style="{StaticResource Section}">
                     <StackPanel>
                         <CheckBox x:Name="BroadcastCaptureOption" AutomationProperties.AutomationId="BroadcastCaptureEnabled"
-                                  Content="直播捕获模式" Checked="BroadcastCaptureChanged" Unchecked="BroadcastCaptureChanged" />
-                        <TextBlock Text="开启后，在抖音直播伴侣的“窗口捕获”中选择“Rifflo 桌面悬浮窗”。"
+                                  Content="启用直播输出" Checked="BroadcastCaptureChanged" Unchecked="BroadcastCaptureChanged" />
+                        <TextBlock Text="开启后，在抖音直播伴侣的“窗口捕获”中选择“Rifflo 直播输出”。若捕获画面无法保留透明，可选纯色底并在素材中添加色度键。"
                                    Foreground="#486080" TextWrapping="Wrap" />
+                        <DockPanel Margin="0,8,0,0">
+                            <TextBlock Text="直播输出底色" Style="{StaticResource Label}" />
+                            <ComboBox x:Name="BroadcastBackgroundOption" AutomationProperties.Name="直播输出底色"
+                                      AutomationProperties.AutomationId="BroadcastBackground"
+                                      SelectedValuePath="Tag" SelectionChanged="OptionsChanged">
+                                <ComboBoxItem Tag="{x:Static settings:BroadcastBackground.Transparent}" Content="透明" />
+                                <ComboBoxItem Tag="{x:Static settings:BroadcastBackground.Green}" Content="绿幕 #00FF00" />
+                                <ComboBoxItem Tag="{x:Static settings:BroadcastBackground.Magenta}" Content="品红 #FF00FF" />
+                                <ComboBoxItem Tag="{x:Static settings:BroadcastBackground.Blue}" Content="蓝幕 #0000FF" />
+                            </ComboBox>
+                        </DockPanel>
                     </StackPanel>
                 </Border>
                 <Border Style="{StaticResource Section}">

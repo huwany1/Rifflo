@@ -1,5 +1,4 @@
 using System.Windows;
-using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -9,9 +8,8 @@ namespace Rifflo.Overlay;
 
 internal sealed class OverlayWindow : Window
 {
-    private static readonly Brush DragBackground = FrozenBrush(Color.FromArgb(6, 0, 0, 0));
-    private readonly Border _surface;
-    private readonly bool _preview;
+    private static readonly Brush DragBackground = OverlaySurface.FrozenBrush(Color.FromArgb(6, 0, 0, 0));
+    private readonly OverlaySurface _surface;
     private readonly CaptionPanel _caption;
     private readonly SpectrumView _spectrum;
     private readonly OverlayLayoutPanel _layout;
@@ -23,9 +21,10 @@ internal sealed class OverlayWindow : Window
 
     public OverlayWindow(bool preview, OverlayFrameClock frames, bool traceFrames = false)
     {
-        _preview = preview;
-        _caption = new CaptionPanel(frames, traceFrames);
-        _spectrum = new SpectrumView(traceFrames);
+        _surface = new OverlaySurface(frames, preview, traceFrames);
+        _caption = _surface.Caption;
+        _spectrum = _surface.Spectrum;
+        _layout = _surface.Layout;
         Title = preview ? "Rifflo 外观预览" : "Rifflo 桌面悬浮窗";
         WindowStyle = WindowStyle.None;
         ResizeMode = ResizeMode.NoResize;
@@ -38,14 +37,6 @@ internal sealed class OverlayWindow : Window
         SizeToContent = SizeToContent.WidthAndHeight;
         UseLayoutRounding = true;
 
-        _layout = new OverlayLayoutPanel(_caption, _spectrum);
-        _surface = new Border
-        {
-            Padding = new Thickness(12, 7, 12, 8),
-            CornerRadius = new CornerRadius(9),
-            BorderThickness = new Thickness(1),
-            Child = _layout
-        };
         Content = _surface;
 
         _drag = new OverlayDragController(this);
@@ -70,7 +61,6 @@ internal sealed class OverlayWindow : Window
     public FrameSample[] GetCaptionFrames() => _caption.GetFrames();
     public double[] GetRenderedBarHeights() => _spectrum.IsVisible ? _spectrum.RenderedBarHeights.ToArray() : [];
     private bool PositionLocked => _appearance?.PositionLocked == true;
-    private bool BroadcastCaptureEnabled => !_preview && _appearance?.BroadcastCaptureEnabled == true;
 
     public void SetTrack(string title, string artist, string source = "", long revision = 0) => _caption.SetTrack(title, artist, source, revision);
     public void SetBands(ReadOnlySpan<float> bands) => _spectrum.SetBands(bands);
@@ -80,23 +70,11 @@ internal sealed class OverlayWindow : Window
     public void ApplySettings(AppSettings settings)
     {
         var positionLockChanged = PositionLocked != settings.PositionLocked;
-        var wasBroadcastCaptureEnabled = BroadcastCaptureEnabled;
         if (_appearance is null || _appearance.Topmost != settings.Topmost)
             Topmost = settings.Topmost;
         if (_appearance is null || _appearance.Opacity != settings.Opacity)
             Opacity = settings.Opacity;
-        if (_appearance is null || _appearance.FontSize != settings.FontSize || _appearance.TextColor != settings.TextColor)
-        {
-            var foreground = (Color)ColorConverter.ConvertFromString(settings.TextColor);
-            _caption.SetAppearance(settings.FontSize, FrozenBrush(foreground));
-            if (_preview)
-                UpdatePreviewSurface(foreground);
-        }
-        if (_appearance is null || _appearance.BarCount != settings.BarCount || _appearance.BarColor != settings.BarColor)
-            _spectrum.SetAppearance(settings.BarCount, FrozenBrush((Color)ColorConverter.ConvertFromString(settings.BarColor)));
-
-        _layout.SetLayout(settings.Layout);
-        _caption.SetViewport(settings.TextWidth, settings.ScrollMode);
+        _surface.ApplyAppearance(settings);
 
         _appearance = settings;
         if (positionLockChanged)
@@ -107,14 +85,14 @@ internal sealed class OverlayWindow : Window
             Background = settings.PositionLocked ? Brushes.Transparent : DragBackground;
             QueuePlacement();
         }
-        if (positionLockChanged || wasBroadcastCaptureEnabled != BroadcastCaptureEnabled)
+        if (positionLockChanged)
             ApplyWindowStyles();
     }
 
     private void ApplyWindowStyles()
     {
         if (_handle != 0)
-            DesktopWindow.Configure(_handle, PositionLocked, toolWindow: !BroadcastCaptureEnabled);
+            DesktopWindow.Configure(_handle, PositionLocked);
     }
 
     public void SetPosition(OverlayPosition? position)
@@ -259,21 +237,6 @@ internal sealed class OverlayWindow : Window
             DesktopWindow.Move(_handle, position.X, position.Y);
     }
 
-    private void UpdatePreviewSurface(Color color)
-    {
-        var luminance = color.R * 0.2126 + color.G * 0.7152 + color.B * 0.0722;
-        _surface.Background = FrozenBrush(luminance >= 130
-            ? Color.FromArgb(209, 17, 23, 34) : Color.FromArgb(228, 247, 250, 255));
-        _surface.BorderBrush = FrozenBrush(luminance >= 130
-            ? Color.FromArgb(126, 158, 194, 240) : Color.FromArgb(165, 49, 85, 130));
-    }
-
-    private static SolidColorBrush FrozenBrush(Color color)
-    {
-        var brush = new SolidColorBrush(color);
-        brush.Freeze();
-        return brush;
-    }
 }
 
 internal sealed record OverlayElementBounds(double X, double Y, double Width, double Height);

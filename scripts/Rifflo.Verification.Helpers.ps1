@@ -36,19 +36,22 @@ function Stop-TestProcess([Diagnostics.Process]$Process) {
     if (!$Process.WaitForExit(2000)) { $Process.Kill($true); $Process.WaitForExit(3000) | Out-Null }
 }
 
-function Start-Rifflo {
+function Start-Rifflo([string]$EventTracePath) {
     $previousSettings = $env:RIFFLO_SETTINGS_PATH
     $previousDiagnostics = $env:RIFFLO_DIAGNOSTICS
     $previousMediaPrefix = $env:RIFFLO_TEST_MEDIA_PREFIX
+    $previousEventTrace = $env:RIFFLO_EVENT_TRACE
     try {
         $env:RIFFLO_SETTINGS_PATH = $script:settingsPath
         $env:RIFFLO_DIAGNOSTICS = $script:diagPath
         $env:RIFFLO_TEST_MEDIA_PREFIX = if ($Mode -eq 'Edge') { $null } else { 'Rifflo.Verification.' }
+        if ($EventTracePath) { $env:RIFFLO_EVENT_TRACE = $EventTracePath }
         Register-TestProcess (Start-Process -FilePath $script:exe -WorkingDirectory (Split-Path $script:exe) -PassThru)
     } finally {
         $env:RIFFLO_SETTINGS_PATH = $previousSettings
         $env:RIFFLO_DIAGNOSTICS = $previousDiagnostics
         $env:RIFFLO_TEST_MEDIA_PREFIX = $previousMediaPrefix
+        $env:RIFFLO_EVENT_TRACE = $previousEventTrace
     }
 }
 
@@ -277,10 +280,12 @@ function Get-VisibleTrayIcon([int]$ExplorerProcessId, [string]$Name) {
     return $null
 }
 
-function Find-TrayRifflo {
-    $normalizedPath = [IO.Path]::GetFullPath($script:settingsPath).ToUpperInvariant()
-    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($normalizedPath)))
-    $trayName = 'Rifflo (' + $hash.Substring(0, 8) + ')'
+function Find-TrayRifflo([string]$TrayName) {
+    if (!$TrayName) {
+        $normalizedPath = [IO.Path]::GetFullPath($script:settingsPath).ToUpperInvariant()
+        $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($normalizedPath)))
+        $TrayName = 'Rifflo (' + $hash.Substring(0, 8) + ')'
+    }
     $tray = [RiffloVerificationNative]::Windows(0) | Where-Object ClassName -EQ 'Shell_TrayWnd' | Select-Object -First 1
     if ($null -ne $tray) {
         $icon = Get-VisibleTrayIcon $tray.ProcessId $trayName
@@ -305,17 +310,30 @@ function Find-TrayRifflo {
     throw "$trayName could not be found in the tray or notification overflow."
 }
 
-function Invoke-RiffloTray([string]$Label) {
+function Find-RiffloTrayMenuPoint([string]$Label, [int]$ProcessId) {
+    $windows = @([RiffloVerificationNative]::Windows($ProcessId) | Where-Object Visible)
+    $element = Find-UiaInWindows $windows $Label
+    if ($null -ne $element) {
+        try {
+            if (!$element.Current.IsOffscreen) { return Get-UiaClickPoint $element }
+        }
+        catch [System.Windows.Automation.ElementNotAvailableException] { }
+    }
+    foreach ($window in $windows | Where-Object ClassName -like 'WindowsForms10.Window.20808.app.*') {
+        $point = [RiffloVerificationNative]::FindNativeMenuItem($window.Hwnd, $ProcessId, $Label)
+        if ($null -ne $point) { return $point }
+    }
+}
+
+function Invoke-RiffloTray([string]$Label, [string]$TrayName) {
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         try {
-            $icon = Find-TrayRifflo
+            $icon = Find-TrayRifflo $TrayName
             $point = Get-UiaClickPoint $icon
             [RiffloVerificationNative]::Click($point.x, $point.y, $true)
-            $menu = Wait-Observation "Rifflo tray menu: $Label" {
-                $windows = @([RiffloVerificationNative]::Windows($script:rifflo.Id) | Where-Object Visible)
-                Find-UiaInWindows $windows $Label
+            $point = Wait-Observation "Rifflo tray menu: $Label" {
+                Find-RiffloTrayMenuPoint $Label $script:rifflo.Id
             } { $true } 2
-            $point = Get-UiaClickPoint $menu
             $hit = [RiffloVerificationNative]::WindowAt($point.x, $point.y)
             if ($hit.ProcessId -ne $script:rifflo.Id) { throw "The test instance's tray menu is obscured." }
             [RiffloVerificationNative]::Click($point.x, $point.y, $false)

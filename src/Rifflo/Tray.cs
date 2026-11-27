@@ -24,7 +24,7 @@ internal sealed class Tray : IDisposable
     {
         var settings = CreateItem("设置", openSettings);
         _position = CreateItem("锁定位置并点击穿透", togglePositionLock);
-        _broadcastCapture = CreateItem("直播捕获模式", toggleBroadcastCapture);
+        _broadcastCapture = CreateItem("启用直播输出", toggleBroadcastCapture);
         _visibility = CreateItem("隐藏悬浮窗", toggleVisibility);
         _frameRate30 = CreateItem("30 帧（默认）", () => setFrameRate(AppSettings.DefaultAnimationFrameRate));
         _frameRate60 = CreateItem("60 帧", () => setFrameRate(AppSettings.HighAnimationFrameRate));

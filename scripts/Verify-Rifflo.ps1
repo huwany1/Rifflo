@@ -9,12 +9,25 @@ param(
     [int]$PhaseSeconds = 62,
     [switch]$KeepTemporaryFiles,
     [switch]$CrossMonitor,
+    [switch]$IsolateBroadcastExecutable,
     [ValidateRange(8, 60)]
     [int]$SourceCycleCount = 24
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($IsolateBroadcastExecutable -and $Mode -ne 'Broadcast') {
+    throw '-IsolateBroadcastExecutable requires -Mode Broadcast.'
+}
+if ($Mode -eq 'Broadcast') {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Run this verification from an elevated PowerShell 7 window using the same Windows account as Explorer.'
+        }
+    } finally { $identity.Dispose() }
+}
 if ($Mode -eq 'EdgeSharedTree') {
     $arguments = @{ PublishDirectory = $PublishDirectory }
     if ($EvidenceDirectory) { $arguments.EvidenceDirectory = $EvidenceDirectory }
@@ -40,7 +53,8 @@ New-Item -ItemType Directory -Path $script:tempDir | Out-Null
 $settingsName = 'check-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
 $script:settingsPath = Join-Path $script:tempDir "$settingsName.json"
 $script:diagPath = Join-Path $script:tempDir 'diagnostics.json'
-$script:exe = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Rifflo.exe'))
+$script:publishedExe = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Rifflo.exe'))
+$script:exe = $script:publishedExe
 $script:rifflo = $null
 $exitCode = 0
 
@@ -442,6 +456,11 @@ function Invoke-DesktopVerification {
     Invoke-PlacementVerification -CrossMonitor:$CrossMonitor
 }
 try {
+    if ($IsolateBroadcastExecutable) {
+        $copy = New-IsolatedBroadcastPackage $script:publishedExe $script:tempDir
+        $script:exe = $copy.Executable
+        Save-Evidence 'broadcast-isolated-package.json' $copy
+    }
     $fixtureProject = Join-Path $repo 'tests\Rifflo.PlaybackFixture\Rifflo.PlaybackFixture.csproj'
     $script:fixture = Join-Path (Split-Path $fixtureProject) 'bin\Release\net10.0-windows10.0.26100.0\Rifflo.PlaybackFixture.exe'
     $localDotnet = Join-Path $repo '.tools\dotnet\dotnet.exe'
@@ -464,10 +483,11 @@ try {
         osArchitecture = $os.OSArchitecture; logicalProcessorCount = [Environment]::ProcessorCount
         interactiveSessionId = (Get-Process -Id $PID).SessionId; powershellVersion = $PSVersionTable.PSVersion.ToString()
         isolatedSettingsPath = $script:settingsPath
-        releaseSha256 = if ($Mode -ne 'Fixtures') { (Get-FileHash -LiteralPath $script:exe -Algorithm SHA256).Hash } else { $null }
-        releaseDllSha256 = if ($Mode -ne 'Fixtures') { (Get-FileHash -LiteralPath (Join-Path (Split-Path $script:exe) 'Rifflo.dll') -Algorithm SHA256).Hash } else { $null }
-        releaseVersion = if ($Mode -ne 'Fixtures') { (Get-Item -LiteralPath $script:exe).VersionInfo.ProductVersion } else { $null }
-        releasePath = if ($Mode -ne 'Fixtures') { $script:exe } else { $null }
+        releaseSha256 = if ($Mode -ne 'Fixtures') { (Get-FileHash -LiteralPath $script:publishedExe -Algorithm SHA256).Hash } else { $null }
+        releaseDllSha256 = if ($Mode -ne 'Fixtures') { (Get-FileHash -LiteralPath (Join-Path (Split-Path $script:publishedExe) 'Rifflo.dll') -Algorithm SHA256).Hash } else { $null }
+        releaseVersion = if ($Mode -ne 'Fixtures') { (Get-Item -LiteralPath $script:publishedExe).VersionInfo.ProductVersion } else { $null }
+        releasePath = if ($Mode -ne 'Fixtures') { $script:publishedExe } else { $null }
+        testExecutablePath = if ($Mode -ne 'Fixtures') { $script:exe } else { $null }
     })
     switch ($Mode) {
         'Fixtures' { Invoke-Fixtures }

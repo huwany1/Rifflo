@@ -53,6 +53,7 @@ internal partial class SettingsWindow : Window
         SpectrumEnabled.IsChecked = settings.SpectrumEnabled;
         LiveCaptureEnabled.IsChecked = settings.LiveCaptureEnabled;
         BroadcastCaptureOption.IsChecked = settings.BroadcastCaptureEnabled;
+        BroadcastBackgroundOption.SelectedValue = settings.BroadcastBackground;
         SensitivitySlider.Value = settings.Sensitivity;
         TopmostOption.IsChecked = settings.Topmost;
         SetColorButton(TextColorButton, settings.TextColor);
@@ -131,6 +132,7 @@ internal partial class SettingsWindow : Window
             BarCount = (int)BarCountSlider.Value,
             SpectrumEnabled = SpectrumEnabled.IsChecked == true,
             LiveCaptureEnabled = LiveCaptureEnabled.IsChecked == true,
+            BroadcastBackground = BroadcastBackgroundOption.SelectedValue is BroadcastBackground background ? background : _settings.BroadcastBackground,
             Sensitivity = SensitivitySlider.Value,
             Topmost = TopmostOption.IsChecked == true,
             PreferredSource = PreferredSource.SelectedValue as string ?? ""

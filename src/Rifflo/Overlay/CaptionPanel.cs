@@ -26,9 +26,12 @@ internal sealed class CaptionPanel : FrameworkElement
     private CaptionDrawing? _line;
     private CaptionDrawing? _staticLine;
     private CaptionDrawing? _marqueeLine;
+    private CaptionDrawing? _fittedLine;
     private long _scrollStart;
     private bool _subscribed;
     private bool _restart;
+    private bool _detachedActive;
+    private bool _marqueeEnabled = true;
 
     public CaptionPanel(OverlayFrameClock? frames = null, bool traceFrames = false)
     {
@@ -47,13 +50,22 @@ internal sealed class CaptionPanel : FrameworkElement
     public bool IsScrolling => _subscribed || _wake.IsEnabled;
     public long OffsetCommitCount { get; private set; }
     public FrameSample[] GetFrames() => _trace?.Snapshot() ?? [];
+    internal event Action? OffsetChanged;
 
-    public void SetTrack(string title, string artist, string source = "", long revision = 0)
+    private bool IsRenderActive => IsVisible || _detachedActive;
+
+    internal void SetDetachedActive(bool active)
+    {
+        _detachedActive = active;
+        RestartScroll();
+    }
+
+    public void SetTrack(string title, string artist, string source = "", long revision = 0, bool marqueeEnabled = true)
     {
         var trackChanged = _revision != revision || !string.Equals(_source, source, StringComparison.OrdinalIgnoreCase);
         _source = source;
         _revision = revision;
-        if (_title == title && _artist == artist)
+        if (_title == title && _artist == artist && _marqueeEnabled == marqueeEnabled)
         {
             if (trackChanged)
                 RestartScroll();
@@ -62,6 +74,7 @@ internal sealed class CaptionPanel : FrameworkElement
 
         _title = title;
         _artist = artist;
+        _marqueeEnabled = marqueeEnabled;
         InvalidateLine(restart: true);
     }
 
@@ -150,10 +163,18 @@ internal sealed class CaptionPanel : FrameworkElement
         var line = _staticLine;
         if (width > 0 && line.Width > width + 1e-6)
         {
-            // Display glyph origins snap to whole pixels. Ideal glyphs retain the fractions in
-            // the existing translation, while captions that fit keep the static text rendering.
-            line = _marqueeLine ??= CaptionDrawing.Create(_title, _artist, _fontSize, _foreground, pixelsPerDip,
-                TextFormattingMode.Ideal).MatchLayout(_staticLine);
+            if (_marqueeEnabled)
+            {
+                // Ideal glyph origins retain fractions in the scrolling translation.
+                line = _marqueeLine ??= CaptionDrawing.Create(_title, _artist, _fontSize, _foreground, pixelsPerDip,
+                    TextFormattingMode.Ideal).MatchLayout(_staticLine);
+            }
+            else
+            {
+                if (_fittedLine?.Width != width)
+                    _fittedLine = line.ScaleTo(width, line.Height * width / line.Width);
+                line = _fittedLine;
+            }
         }
         if (!ReferenceEquals(_line, line))
         {
@@ -166,7 +187,7 @@ internal sealed class CaptionPanel : FrameworkElement
 
     private void InvalidateLine(bool restart)
     {
-        _line = _staticLine = _marqueeLine = null;
+        _line = _staticLine = _marqueeLine = _fittedLine = null;
         _restart |= restart;
         InvalidateMeasure();
         InvalidateVisual();
@@ -177,7 +198,7 @@ internal sealed class CaptionPanel : FrameworkElement
         StopScroll();
         SetOffset(0);
         _scrollStart = Stopwatch.GetTimestamp();
-        if (IsVisible && _viewportWidth > 0 && ContentWidth > _viewportWidth + 1e-6)
+        if (_marqueeEnabled && IsRenderActive && _viewportWidth > 0 && ContentWidth > _viewportWidth + 1e-6)
             ScheduleWake(CaptionMarquee.HoldSeconds);
     }
 
@@ -197,7 +218,7 @@ internal sealed class CaptionPanel : FrameworkElement
     private void Wake(object? sender, EventArgs args)
     {
         _wake.Stop();
-        if (IsVisible)
+        if (IsRenderActive)
             SetSubscribed(true);
     }
 
@@ -215,7 +236,7 @@ internal sealed class CaptionPanel : FrameworkElement
 
     private void Scroll(long now)
     {
-        if (!_subscribed || !IsVisible)
+        if (!_subscribed || !IsRenderActive)
             return;
 
         SetOffset(CaptionMarquee.GetOffset(ContentWidth - _viewportWidth, _mode,
@@ -230,10 +251,11 @@ internal sealed class CaptionPanel : FrameworkElement
             return;
 
         _translation.X = -value;
-        if (IsVisible)
+        if (IsRenderActive)
         {
             OffsetCommitCount++;
             _trace?.Record(value);
+            OffsetChanged?.Invoke();
         }
     }
 }

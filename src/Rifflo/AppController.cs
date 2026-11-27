@@ -17,6 +17,7 @@ internal sealed class AppController : IDisposable
     private readonly OverlayFrameClock _frames = new();
     private readonly OverlayWindow _real;
     private readonly OverlayWindow _preview;
+    private readonly BroadcastSpectrum _broadcastSpectrum = new();
     private readonly Tray _tray;
     private readonly DispatcherTimer _pauseTail;
     private readonly DispatcherTimer _save;
@@ -25,6 +26,7 @@ internal sealed class AppController : IDisposable
     private readonly PlaybackEventTrace? _eventTrace = PlaybackEventTrace.FromEnvironment();
     private AppSettings _settings;
     private SettingsWindow? _settingsWindow;
+    private BroadcastWindow? _broadcast;
     private TrackState _track = TrackState.Empty;
     private TrackState _observedTrack = TrackState.Empty;
     private TrackState _appliedTrack = TrackState.Empty;
@@ -41,6 +43,7 @@ internal sealed class AppController : IDisposable
     private bool _tailHasSpectrum;
     private bool _spectrumVisible;
     private bool _spectrumFramesRunning;
+    private bool _broadcastPauseFramesRunning;
     private SpectrumPresentation _spectrum;
     private bool _needsSave;
     private bool _saveSucceeded = true;
@@ -91,6 +94,7 @@ internal sealed class AppController : IDisposable
     {
         _eventTrace?.Write(new { Kind = "AppStarted", StopwatchTimestamp = Stopwatch.GetTimestamp(),
             StopwatchFrequency = Stopwatch.Frequency, FrameRate = _settings.AnimationFrameRate });
+        UpdateBroadcastWindow();
         _diagnosticTimer?.Start();
         WriteDiagnosticSnapshot();
         _ = StartMediaAsync();
@@ -177,6 +181,7 @@ internal sealed class AppController : IDisposable
         _disposed = true;
         _eventTrace?.Write(new { Kind = "AppStopping", StopwatchTimestamp = Stopwatch.GetTimestamp() });
         SetSpectrumFramesRunning(false);
+        CloseBroadcastWindow();
         _frames.Dispose();
         _pauseTail.Stop();
         _save.Stop();
@@ -259,7 +264,7 @@ internal sealed class AppController : IDisposable
 
     private void BandsAvailable() => FromWorker(() =>
     {
-        if (!HasPendingTrack && _spectrum.Mode == SpectrumMode.Live && _real.IsVisible)
+        if (!HasPendingTrack && _spectrum.Mode == SpectrumMode.Live && (_real.IsVisible || _broadcast is not null))
             SetSpectrumFramesRunning(true);
     });
 
@@ -268,7 +273,7 @@ internal sealed class AppController : IDisposable
         var previous = _track;
         var sameSession = state.IsSameSession(previous);
         _track = state;
-        if (state.State == PlayState.Paused && sameSession && state.HasTitle && _real.IsVisible)
+        if (state.State == PlayState.Paused && !state.IsTransition && sameSession && state.HasTitle && _real.IsVisible)
         {
             if (previous.IsPlaying || previous.IsTransition || (_pauseStartedAt is { } startedAt && startedAt != state.ObservedAt))
             {
@@ -282,9 +287,9 @@ internal sealed class AppController : IDisposable
             EndPauseTail();
         }
 
+        ApplyCaption();
         if (!state.IsTransition && (!sameSession || !previous.AudioCompetition.Equals(state.AudioCompetition)) && !_spectrum.UsesPreset)
             ClearSpectrum();
-        ApplyCaption();
         Refresh();
     }
 
@@ -326,14 +331,15 @@ internal sealed class AppController : IDisposable
             EndPauseTail();
         var playing = _track.IsPlaying;
         var (showReal, showPreview) = OverlayPlayback.Resolve(_track, _pauseStartedAt.HasValue, _manuallyHidden, _settingsWindow?.IsVisible == true);
-        if (!_track.IsTransition || !MatchesRequestedTrack || !SpectrumPresentation.CaptureEnabled(_settings, _track, _manuallyHidden))
-            ReconcileAudio(SpectrumPresentation.WantsCapture(_settings, _track, playing, _manuallyHidden));
+        var hidePlaybackSpectrum = _manuallyHidden && _broadcast is null;
+        if (!_track.IsTransition || !MatchesRequestedTrack || !SpectrumPresentation.CaptureEnabled(_settings, _track, hidePlaybackSpectrum))
+            ReconcileAudio(SpectrumPresentation.WantsCapture(_settings, _track, playing, hidePlaybackSpectrum));
 
         if (!_settings.SpectrumEnabled)
             _tailHasSpectrum = false;
         _spectrumVisible = showReal && _settings.SpectrumEnabled && (playing || _track.IsTransition || _tailHasSpectrum);
         var previous = _spectrum;
-        _spectrum = SpectrumPresentation.Resolve(_settings, _track, playing, _manuallyHidden,
+        _spectrum = SpectrumPresentation.Resolve(_settings, _track, playing, hidePlaybackSpectrum,
             showPauseSpectrum: !playing && _spectrumVisible, showPreview, _audio.CaptureStatus, _requestedGeneration, _audioFailed);
         var modeChanged = previous.Mode != _spectrum.Mode;
         if (modeChanged && _spectrum.Mode != SpectrumMode.Live)
@@ -489,13 +495,13 @@ internal sealed class AppController : IDisposable
                 return;
         }
 
-        _real.SetBands(_levels);
+        SubmitPlaybackBands(now);
     }
 
     private bool DrawLiveBands(long now)
     {
         var moving = _audio.ReadBands(_levels, _settings.Sensitivity, now, out var sampleGeneration);
-        _real.SetBands(_levels);
+        SubmitPlaybackBands(now);
         _audio.BandsSubmitted(sampleGeneration);
         return moving;
     }
@@ -503,7 +509,36 @@ internal sealed class AppController : IDisposable
     private void ClearSpectrum()
     {
         Array.Clear(_levels);
+        SubmitPlaybackBands(Stopwatch.GetTimestamp());
+    }
+
+    private void SubmitPlaybackBands(long now)
+    {
         _real.SetBands(_levels);
+        if (_broadcast is not null && _broadcastSpectrum.Playback == BroadcastPlayback.Playing)
+            DrawBroadcastSpectrum(now);
+    }
+
+    private void DrawBroadcastSpectrum(long now)
+    {
+        if (_broadcast is not { } broadcast)
+            return;
+
+        var fadingOut = _broadcastSpectrum.Update(_levels, _settings.SpectrumEnabled, now);
+        broadcast.SetBands(_broadcastSpectrum.Bands);
+        SetBroadcastPauseFramesRunning(fadingOut);
+    }
+
+    private void SetBroadcastPauseFramesRunning(bool running)
+    {
+        if (_broadcastPauseFramesRunning == running)
+            return;
+
+        _broadcastPauseFramesRunning = running;
+        if (running)
+            _frames.Tick += DrawBroadcastSpectrum;
+        else
+            _frames.Tick -= DrawBroadcastSpectrum;
     }
 
     private void ToggleVisibility()
@@ -548,6 +583,7 @@ internal sealed class AppController : IDisposable
 
         var oldSettings = _settings;
         _settings = settings;
+        var broadcastChanged = settings.BroadcastCaptureEnabled != oldSettings.BroadcastCaptureEnabled;
         _eventTrace?.Write(new { Kind = "SettingsUpdated", StopwatchTimestamp = Stopwatch.GetTimestamp(), settings.AnimationFrameRate,
             settings.LiveCaptureEnabled, settings.SpectrumEnabled, settings.BroadcastCaptureEnabled });
         if (settings.AnimationFrameRate != oldSettings.AnimationFrameRate)
@@ -568,16 +604,17 @@ internal sealed class AppController : IDisposable
                 ApplyPosition();
             ApplyAppearance();
         }
-        else if (settings.BroadcastCaptureEnabled != oldSettings.BroadcastCaptureEnabled)
-        {
-            _real.ApplySettings(settings);
-        }
+        if (broadcastChanged)
+            UpdateBroadcastWindow();
 
         _settingsWindow?.SetSettings(_settings);
         _needsSave = true;
         _save.Stop();
-        _save.Start();
-        if (otherSettingsChanged)
+        if (broadcastChanged)
+            SaveSettings();
+        else
+            _save.Start();
+        if (otherSettingsChanged || broadcastChanged)
             Refresh();
         else
             UpdateTray();
@@ -587,12 +624,65 @@ internal sealed class AppController : IDisposable
     {
         _real.ApplySettings(_settings);
         _preview.ApplySettings(_settings);
+        _broadcast?.ApplySettings(_settings);
         ApplyCaption();
         _preview.SetTrack("That Girl&Talking to the Moon (Full)", _settings.ShowArtist ? "4AGX" : "");
     }
 
-    private void ApplyCaption() => _real.SetTrack(OneLine(_track.Title), _settings.ShowArtist ? OneLine(_track.Artist) : "",
-        _track.Source, _track.CaptionRevision);
+    private void ApplyCaption()
+    {
+        _real.SetTrack(OneLine(_track.Title), _settings.ShowArtist ? OneLine(_track.Artist) : "", _track.Source, _track.CaptionRevision);
+        UpdateBroadcastPlayback();
+    }
+
+    private void UpdateBroadcastWindow()
+    {
+        if (!_settings.BroadcastCaptureEnabled)
+        {
+            CloseBroadcastWindow();
+            return;
+        }
+
+        if (_broadcast is not null)
+            return;
+
+        _broadcast = new BroadcastWindow(_frames);
+        _broadcast.ApplySettings(_settings);
+        UpdateBroadcastPlayback();
+        DrawBroadcastSpectrum(Stopwatch.GetTimestamp());
+        _broadcast.SetShown(true);
+    }
+
+    private void CloseBroadcastWindow()
+    {
+        if (_broadcast is not { } broadcast)
+            return;
+
+        SetBroadcastPauseFramesRunning(false);
+        _broadcast = null;
+        _broadcastSpectrum.SetPlayback(BroadcastPlayback.Waiting, Stopwatch.GetTimestamp());
+        broadcast.Dispose();
+    }
+
+    private void UpdateBroadcastPlayback()
+    {
+        if (_broadcast is not { } broadcast)
+            return;
+
+        var playback = !_track.HasTitle ? BroadcastPlayback.Waiting
+            : _track.IsPlaying || _track.IsTransition ? BroadcastPlayback.Playing
+            : _track.State == PlayState.Paused ? BroadcastPlayback.Paused
+            : BroadcastPlayback.Waiting;
+        broadcast.SetPlayback(playback, OneLine(_track.Title), _settings.ShowArtist ? OneLine(_track.Artist) : "",
+            _track.Source, _track.CaptionRevision);
+        var now = Stopwatch.GetTimestamp();
+        if (_broadcastSpectrum.SetPlayback(playback, now))
+            _eventTrace?.Write(new { Kind = "BroadcastPlayback", StopwatchTimestamp = now, Playback = playback.ToString() });
+        if (playback != BroadcastPlayback.Playing || !_settings.SpectrumEnabled)
+            DrawBroadcastSpectrum(now);
+        else
+            SetBroadcastPauseFramesRunning(false);
+    }
 
     private static string OneLine(string text) => text.Replace('\r', ' ').Replace('\n', ' ')
         .Replace('\v', ' ').Replace('\f', ' ').Replace('\u0085', ' ').Replace('\u2028', ' ').Replace('\u2029', ' ').Trim();
@@ -722,6 +812,10 @@ internal sealed class AppController : IDisposable
             Preview = _preview.IsVisible,
             OverlayWindowHandle = new System.Windows.Interop.WindowInteropHelper(_real).Handle.ToInt64(),
             PreviewWindowHandle = new System.Windows.Interop.WindowInteropHelper(_preview).Handle.ToInt64(),
+            BroadcastWindowHandle = _broadcast?.Handle.ToInt64() ?? 0,
+            BroadcastPlayback = _broadcast is null ? null : _broadcastSpectrum.Playback.ToString(),
+            BroadcastBands = _broadcast is null ? null : _broadcastSpectrum.Bands.ToArray(),
+            BroadcastBackground = _settings.BroadcastBackground.ToString(),
             SettingsVisible = _settingsWindow?.IsVisible == true,
             _settings.PositionLocked,
             _settings.SpectrumEnabled,

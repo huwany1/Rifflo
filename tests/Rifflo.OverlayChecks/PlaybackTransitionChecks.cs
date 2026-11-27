@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using Rifflo;
 using Rifflo.Audio;
 using Rifflo.Media;
 using Rifflo.Overlay;
@@ -16,7 +17,8 @@ internal static class PlaybackTransitionChecks
         CheckQueuedTimeouts();
         CheckRemovalAndHandoff();
         CheckPauseAndUserControls();
-        Console.WriteLine("Playback transition checks passed: historical KuGou next and previous, untitled and rapid updates, 299/300/301 ms at 30/60 FPS, pause, handoff, and user controls.");
+        CheckBroadcastSpectrum();
+        Console.WriteLine("Playback transition checks passed: historical KuGou switches, untitled updates, 299/300/301 ms at 30/60 FPS, pause and recovery, handoff, user controls, and broadcast spectrum fades.");
     }
 
     private static void ReplayHistoricalSwitches()
@@ -147,17 +149,62 @@ internal static class PlaybackTransitionChecks
             "settings apply immediately, while a matching live connection drives its own decay");
         Require(!noCapture.UsesPreset && noCapture.DrawsFrames(true, true) && !noCapture.DrawsFrames(true, false), "a disconnected transition fades existing bars to rest without a preset");
 
-        var paused = playback.Observe(Track(PlayState.Paused, ""), At(1180));
-        Require(paused is { Title: "First", IsTransition: false, AudioEligible: false } && paused.ObservedAt == At(1180), "explicit pause ends the transition and records its own starting time");
+        var brieflyPaused = playback.Observe(Track(PlayState.Paused, ""), At(1180));
+        Require(brieflyPaused is { Title: "First", IsTransition: true }, "a transient pause without metadata keeps the program caption");
+        Require(playback.Observe(Track(PlayState.Playing, "Second"), At(1210)).IsPlaying, "valid playback inside the hold skips the paused caption");
+        var pendingPause = playback.Observe(Track(PlayState.Paused, ""), At(1400));
+        Require(pendingPause is { Title: "Second", IsTransition: true }, "an ordinary pause is held before it is confirmed");
+        playback.Observe(Track(PlayState.Paused, "Second"), At(1500));
+        Require(playback.Expire(At(1699)) is null, "the pause remains provisional at 299 ms");
+        var paused = playback.Expire(At(1700))!;
+        Require(paused is { Title: "Second", State: PlayState.Paused, IsTransition: false, AudioEligible: false } &&
+            paused.ObservedAt == At(1400), "a confirmed pause retains its caption and records the first pause sample");
         var newMetadata = playback.Observe(Track(PlayState.Paused, "Renamed"), At(2700));
-        Require(newMetadata.ObservedAt == At(1180), "paused metadata cannot restart the pause tail");
-        Require(OverlayPlayback.PauseRemaining(newMetadata.ObservedAt, At(2700)) == TimeSpan.FromMilliseconds(480), "a UI backlog does not extend the pause countdown");
-        Require(OverlayPlayback.PauseRemaining(newMetadata.ObservedAt, At(3180)) == TimeSpan.Zero, "pause tail expires two seconds after the pause event");
+        Require(newMetadata.ObservedAt == At(1400), "paused metadata cannot restart the pause tail");
+        Require(OverlayPlayback.PauseRemaining(newMetadata.ObservedAt, At(2700)) == TimeSpan.FromMilliseconds(700), "a UI backlog does not extend the pause countdown");
+        Require(OverlayPlayback.PauseRemaining(newMetadata.ObservedAt, At(3400)) == TimeSpan.Zero, "pause tail expires two seconds after the pause event");
         Require(OverlayPlayback.Resolve(paused, true, false, true).ShowReal, "the pause tail keeps the real title visible");
         Require(OverlayPlayback.Resolve(paused, false, false, true).ShowPreview, "idle preview follows the pause tail");
         var resumed = playback.Observe(Track(PlayState.Playing, "Renamed"), At(3000));
         Require(OverlayPlayback.Resolve(resumed, false, false, true).ShowReal, "resuming restores real playback before an old pause trigger can hide it");
         Require(OverlayPlayback.Resolve(resumed, false, true, true) == new OverlayPlayback(false, false), "later Playing honors the manual hide preference");
+
+        playback.Observe(Track(PlayState.Paused, ""), At(3100));
+        playback.Observe(Track(PlayState.Stopped, ""), At(3300));
+        Require(playback.Expire(At(3400)) is { State: PlayState.Stopped, Title: "", IsTransition: false },
+            "stopping during the pause observation period ends the program");
+    }
+
+    private static void CheckBroadcastSpectrum()
+    {
+        var spectrum = new BroadcastSpectrum();
+        float[] signal = [0.8f, 0.4f];
+        spectrum.Update(signal, enabled: true, At(900));
+        Require(spectrum.Bands.SequenceEqual(new float[2]), "waiting ignores source levels and stays at the baseline");
+        spectrum.SetPlayback(BroadcastPlayback.Playing, At(1000));
+        spectrum.Update(signal, enabled: true, At(1000));
+        Require(spectrum.Bands.SequenceEqual(new float[2]), "starting playback begins from the displayed baseline");
+        spectrum.Update(signal, enabled: true, At(1125));
+        Require(Math.Abs(spectrum.Bands[0] - 0.4f) < 0.001f, "playing ramps toward the shared source");
+        spectrum.Update(signal, enabled: true, At(1250));
+        Require(spectrum.Bands.SequenceEqual(signal), "playing reaches the source levels after the 250 ms attack");
+
+        spectrum.SetPlayback(BroadcastPlayback.Paused, At(1300));
+        Require(spectrum.Update(signal, enabled: true, At(1300)) && spectrum.Bands.SequenceEqual(signal),
+            "confirmed pause starts from the last displayed bands");
+        Require(spectrum.Update(signal, enabled: true, At(1500)) && Math.Abs(spectrum.Bands[0] - 0.4f) < 0.001f,
+            "halfway through pause the rendered band height is decreasing");
+        Require(!spectrum.Update(signal, enabled: true, At(1700)) && spectrum.Bands.SequenceEqual(new float[2]),
+            "the broadcast spectrum stops at zero after 400 ms");
+
+        spectrum.SetPlayback(BroadcastPlayback.Playing, At(1800));
+        spectrum.Update(new float[2], enabled: true, At(2100));
+        spectrum.Update(signal, enabled: true, At(2300));
+        Require(spectrum.Bands.SequenceEqual(new float[2]), "the resume ramp waits for the first nonzero live sample");
+        spectrum.Update(signal, enabled: true, At(2550));
+        Require(spectrum.Bands.SequenceEqual(signal), "resuming restores the current source without switching spectrum sources");
+        Require(!spectrum.Update(signal, enabled: false, At(2600)) && spectrum.Bands.SequenceEqual(new float[2]),
+            "disabling the spectrum clears and stops its broadcast bands");
     }
 
     private static TrackState Track(PlayState state, string title) => new("kugou", title, "", state) { SessionId = 1 };

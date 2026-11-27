@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -14,8 +15,11 @@ public static class RiffloVerificationNative
         public string Title { get; set; }
         public string ClassName { get; set; }
         public bool Visible { get; set; }
+        public bool Minimized { get; set; }
         public long ExtendedStyle { get; set; }
         public Rect Bounds { get; set; }
+        public int ClientWidth { get; set; }
+        public int ClientHeight { get; set; }
         public uint Dpi { get; set; }
     }
 
@@ -26,6 +30,20 @@ public static class RiffloVerificationNative
         public bool Primary { get; set; }
         public string Device { get; set; }
         public uint RefreshHz { get; set; }
+    }
+
+    public sealed class LayeredAttributes
+    {
+        public uint ColorKey { get; set; }
+        public byte Alpha { get; set; }
+        public uint Flags { get; set; }
+    }
+
+    public static LayeredAttributes ReadLayeredAttributes(long hwnd)
+    {
+        return GetLayeredWindowAttributes(new IntPtr(hwnd), out var key, out var alpha, out var flags)
+            ? new LayeredAttributes { ColorKey = key, Alpha = alpha, Flags = flags }
+            : null;
     }
 
     public sealed class ScreenSample
@@ -111,6 +129,30 @@ public static class RiffloVerificationNative
         return windows.ToArray();
     }
 
+    public static byte[] ReadEmbeddedManifest(string path)
+    {
+        const uint LoadLibraryAsDataFile = 2;
+        var module = LoadLibraryEx(path, IntPtr.Zero, LoadLibraryAsDataFile);
+        if (module == IntPtr.Zero)
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        try
+        {
+            var resource = FindResource(module, new IntPtr(1), new IntPtr(24));
+            if (resource == IntPtr.Zero)
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            var loaded = LoadResource(module, resource);
+            var data = LockResource(loaded);
+            var size = SizeofResource(module, resource);
+            if (data == IntPtr.Zero || size == 0)
+                throw new InvalidOperationException("The executable did not expose a readable embedded manifest.");
+
+            var manifest = new byte[size];
+            Marshal.Copy(data, manifest, 0, manifest.Length);
+            return manifest;
+        }
+        finally { FreeLibrary(module); }
+    }
+
     public static WindowInfo Foreground()
     {
         return WithPhysicalCoordinates(() =>
@@ -178,6 +220,41 @@ public static class RiffloVerificationNative
                 return state is int ? ((int)state & 0x10) != 0 : (bool?)null; // STATE_SYSTEM_CHECKED
             }
             finally { Marshal.ReleaseComObject(item); }
+        });
+    }
+
+    public static Point? FindNativeMenuItem(long windowHandle, uint processId, string name)
+    {
+        return WithPhysicalCoordinates<Point?>(() =>
+        {
+            var menu = new IntPtr(windowHandle);
+            GetWindowThreadProcessId(menu, out var owner);
+            if (owner != processId || !IsWindowVisible(menu) || !GetWindowRect(menu, out var bounds) ||
+                bounds.Right - bounds.Left < 8 || bounds.Bottom - bounds.Top < 8)
+                return null;
+
+            var x = bounds.Left + (bounds.Right - bounds.Left) / 3;
+            for (var y = bounds.Top + 4; y < bounds.Bottom - 3; y += 5)
+            {
+                var point = new Point { X = x, Y = y };
+                var hit = WindowFromPoint(point);
+                if (hit != menu && GetAncestor(hit, 2) != menu)
+                    continue;
+                GetWindowThreadProcessId(hit, out var hitProcessId);
+                if (hitProcessId != processId ||
+                    AccessibleObjectFromPoint(point, out var item, out var child) < 0 || item == null)
+                    continue;
+                try
+                {
+                    if (item.GetAccRole(child) is int role && role == 0x0C &&
+                        string.Equals(item.GetAccName(child), name, StringComparison.Ordinal) &&
+                        item.GetAccState(child) is int state && (state & 0x1) == 0) // STATE_SYSTEM_UNAVAILABLE
+                        return point;
+                }
+                catch (COMException) { }
+                finally { Marshal.ReleaseComObject(item); }
+            }
+            return null;
         });
     }
 
@@ -300,10 +377,13 @@ public static class RiffloVerificationNative
         GetClassName(hwnd, className, className.Capacity);
         Rect bounds;
         GetWindowRect(hwnd, out bounds);
+        GetClientRect(hwnd, out var client);
         return new WindowInfo
         {
             Hwnd = hwnd.ToInt64(), ProcessId = pid, Title = title.ToString(), ClassName = className.ToString(),
-            Visible = IsWindowVisible(hwnd), ExtendedStyle = GetWindowLongPtr(hwnd, -20).ToInt64(), Bounds = bounds,
+            Visible = IsWindowVisible(hwnd), Minimized = IsIconic(hwnd),
+            ExtendedStyle = GetWindowLongPtr(hwnd, -20).ToInt64(), Bounds = bounds,
+            ClientWidth = client.Right - client.Left, ClientHeight = client.Bottom - client.Top,
             Dpi = GetDpiForWindow(hwnd),
         };
     }
@@ -331,6 +411,12 @@ public static class RiffloVerificationNative
         [return: MarshalAs(UnmanagedType.Struct)] object GetAccState([MarshalAs(UnmanagedType.Struct)] object child);
     }
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr LoadLibraryEx(string path, IntPtr file, uint flags);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr FindResource(IntPtr module, IntPtr name, IntPtr type);
+    [DllImport("kernel32.dll")] private static extern IntPtr LoadResource(IntPtr module, IntPtr resource);
+    [DllImport("kernel32.dll")] private static extern IntPtr LockResource(IntPtr resource);
+    [DllImport("kernel32.dll")] private static extern uint SizeofResource(IntPtr module, IntPtr resource);
+    [DllImport("kernel32.dll")] private static extern bool FreeLibrary(IntPtr module);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
     [DllImport("user32.dll")] private static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, EnumMonitorsProc callback, IntPtr parameter);
     [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")] private static extern bool GetMonitorInfo(IntPtr monitor, ref NativeMonitorInfo info);
@@ -343,7 +429,10 @@ public static class RiffloVerificationNative
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder buffer, int length);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder buffer, int length);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool GetLayeredWindowAttributes(IntPtr hwnd, out uint key, out byte alpha, out uint flags);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern IntPtr GetWindowLongPtr(IntPtr hwnd, int index);
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);

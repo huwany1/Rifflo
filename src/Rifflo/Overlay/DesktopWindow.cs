@@ -27,6 +27,10 @@ internal static class DesktopWindow
     private const int SwapButton = 23;
     private const int LeftButton = 1;
     private const int RightButton = 2;
+    private const int VirtualScreenLeft = 76;
+    private const int VirtualScreenTop = 77;
+    private const int VirtualScreenWidth = 78;
+    private const int VirtualScreenHeight = 79;
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct Point(int x, int y)
@@ -68,12 +72,11 @@ internal static class DesktopWindow
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Key;
     }
 
-    internal static void Configure(nint window, bool clickThrough, bool toolWindow)
+    internal static void Configure(nint window, bool clickThrough)
     {
         var previousStyle = GetWindowLongPtr(window, ExtendedStyle).ToInt64();
-        var style = previousStyle | NoActivateStyle;
+        var style = previousStyle | NoActivateStyle | ToolWindow;
         style = clickThrough ? style | Transparent : style & ~Transparent;
-        style = toolWindow ? style | ToolWindow : style & ~ToolWindow;
         if (style == previousStyle)
             return;
 
@@ -87,6 +90,62 @@ internal static class DesktopWindow
     internal static bool IsPrimaryButtonDown() => GetAsyncKeyState(GetSystemMetrics(SwapButton) == 0 ? LeftButton : RightButton) < 0;
 
     internal static nint MonitorAt(Point position) => MonitorFromPoint(position, 0);
+
+    internal static Rect? FindDisplayBoundsForFrame(int width, int height)
+    {
+        var primary = MonitorFromPoint(new Point(0, 0), DefaultToPrimary);
+        var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+        if (primary != 0 && GetMonitorInfo(primary, ref info) && Fits(info.Monitor))
+            return info.Monitor;
+
+        Rect? result = null;
+        EnumDisplayMonitors(0, 0, FindFirstFit, 0);
+        return result;
+
+        bool Fits(Rect area) => area.Width >= width && area.Height >= height;
+
+        bool FindFirstFit(nint monitor, nint dc, ref Rect area, nint parameter)
+        {
+            if (!Fits(area))
+                return true;
+
+            result = area;
+            return false;
+        }
+    }
+
+    internal static Rect? FindVirtualDisplayBounds()
+    {
+        Rect? bounds = null;
+        if (EnumDisplayMonitors(0, 0, AddMonitor, 0) && bounds is not null)
+            return bounds;
+
+        var width = GetSystemMetrics(VirtualScreenWidth);
+        var height = GetSystemMetrics(VirtualScreenHeight);
+        if (width <= 0 || height <= 0)
+            return bounds;
+
+        var left = GetSystemMetrics(VirtualScreenLeft);
+        var top = GetSystemMetrics(VirtualScreenTop);
+        return new Rect { Left = left, Top = top, Right = left + width, Bottom = top + height };
+
+        bool AddMonitor(nint monitor, nint dc, ref Rect area, nint parameter)
+        {
+            if (area.Width <= 0 || area.Height <= 0)
+                return true;
+
+            bounds = bounds is { } current
+                ? new Rect
+                {
+                    Left = Math.Min(current.Left, area.Left),
+                    Top = Math.Min(current.Top, area.Top),
+                    Right = Math.Max(current.Right, area.Right),
+                    Bottom = Math.Max(current.Bottom, area.Bottom)
+                }
+                : area;
+            return true;
+        }
+    }
 
     internal static WorkArea? FindPrimaryWorkArea() => GetWorkArea(MonitorFromPoint(new Point(0, 0), DefaultToPrimary));
 
@@ -143,6 +202,11 @@ internal static class DesktopWindow
 
     [DllImport("user32.dll")]
     private static extern nint MonitorFromPoint(Point point, uint flags);
+
+    private delegate bool MonitorEnumerator(nint monitor, nint dc, ref Rect bounds, nint parameter);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumDisplayMonitors(nint dc, nint clip, MonitorEnumerator callback, nint parameter);
 
     [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern bool GetMonitorInfo(nint monitor, ref MonitorInfo info);

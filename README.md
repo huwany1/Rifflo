@@ -30,9 +30,11 @@ Rifflo 从 Windows 系统媒体会话读取歌曲信息。播放器需要向系�
 
 ## 在抖音直播伴侣中显示歌名
 
-1. 播放一首歌，确认桌面上已出现悬浮窗，在 Rifflo 托盘菜单中勾选**直播捕获模式**。
-2. 在直播伴侣中打开**添加素材 → 窗口捕获**，选择 **Rifflo 桌面悬浮窗**。如果列表已打开，刷新或重开列表。**Rifflo 外观预览**是设置中的样例窗口。
-3. 如果还用 OBS 捕获游戏，将 Rifflo 素材放在 OBS 画面上方，即可单独调整歌名的位置和大小。开播前在直播伴侣预览中检查透明背景，以及暂停和恢复播放后的画面。
+以下步骤适用于包含独立直播输出的构建。上方的 0.1.2 下载是此前发布的版本，可按下文从源码构建当前版本。
+
+1. 双击当前构建的 `Rifflo.exe`，按 Windows 的 UAC 提示授予管理员权限。在托盘菜单或设置中勾选**启用直播输出**。此开关默认关闭，并会记住上次选择。播放器尚未启动时，直播输出会显示「等待播放」。
+2. 在直播伴侣中打开**添加素材 → 窗口捕获**，选择 **Rifflo 直播输出**，放在游戏或图片上方。已有旧版素材时，在原素材设置中改选窗口。直播输出画幅固定为 **640 × 128 像素**，首次改选后检查文字和频谱的位置与缩放。
+3. 使用直播伴侣 13.3.5 时，关闭「兼容性捕获：可能采集到窗口附近画面」。本机实测，关闭该选项后透明底显示全黑。可在 Rifflo 的**直播输出底色**选**纯绿 #00FF00**，再在同一素材的**绿幕抠图**中选相同颜色。如果文字或频谱接近绿色，可把两边一起改为品红 `#FF00FF` 或蓝色 `#0000FF`。以预览中能同时看清直播背景、文字边缘和细谱柱为准。 [窗口捕获指南](https://streamingtool.douyin.com/docs/guide_window)
 
 ## 开发与测试
 
@@ -81,7 +83,7 @@ dotnet run --project .\tests\Rifflo.OverlayChecks -c Release
 <details>
 <summary>桌面验收与诊断</summary>
 
-完成上方构建后，可在 Windows 11 的交互式桌面用 PowerShell 7.4 或更高版本运行验收。窗口检查会移动鼠标，请在桌面空闲时执行。以下示例检查直播捕获窗口，结果保存在 `artifacts/verification/broadcast/`。
+完成上方构建后，可在 Windows 11 的交互式桌面中，以当前 Windows 用户的管理员权限打开 PowerShell 7.4 或更高版本，运行以下桌面验收。脚本使用独立配置并启动测试实例。测试会移动鼠标并创建同名直播输出，请在桌面空闲且直播伴侣没有使用 Rifflo 素材时运行。结果保存在 `artifacts/verification/broadcast/`。
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Verify-Rifflo.ps1 -Mode Broadcast -PublishDirectory .\artifacts\publish\win-x64

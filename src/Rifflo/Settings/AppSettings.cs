@@ -22,6 +22,14 @@ public enum CaptionScrollMode
     Bounce
 }
 
+public enum BroadcastBackground
+{
+    Transparent,
+    Green,
+    Magenta,
+    Blue
+}
+
 public sealed record AppSettings
 {
     public const int DefaultAnimationFrameRate = 30;
@@ -54,6 +62,8 @@ public sealed record AppSettings
     public bool Topmost { get; init; } = true;
     [JsonConverter(typeof(BroadcastCaptureEnabledSettingConverter))]
     public bool BroadcastCaptureEnabled { get; init; }
+    [JsonConverter(typeof(BroadcastBackgroundSettingConverter))]
+    public BroadcastBackground BroadcastBackground { get; init; }
     public string PreferredSource { get; init; } = "";
 
     public AppSettings Normalize() => this with
@@ -67,6 +77,7 @@ public sealed record AppSettings
         Layout = Enum.IsDefined(Layout) ? Layout : Defaults.Layout,
         TextWidth = Clamp(TextWidth, MinimumTextWidth, MaximumTextWidth, Defaults.TextWidth),
         ScrollMode = Enum.IsDefined(ScrollMode) ? ScrollMode : Defaults.ScrollMode,
+        BroadcastBackground = Enum.IsDefined(BroadcastBackground) ? BroadcastBackground : Defaults.BroadcastBackground,
         AnimationFrameRate = AnimationFrameRate == HighAnimationFrameRate ? HighAnimationFrameRate : DefaultAnimationFrameRate,
         Position = Position is { MonitorId: { } monitorId } && string.IsNullOrWhiteSpace(monitorId)
             ? Position with { MonitorId = null }

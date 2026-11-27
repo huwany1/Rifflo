@@ -5,13 +5,17 @@
     <UseWPF>true</UseWPF>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <ApplicationManifest>../../src/Rifflo/app.manifest</ApplicationManifest>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/Rifflo/Audio/AudioCaptureStatus.cs" Link="AudioCaptureStatus.cs" />
+    <Compile Include="../../src/Rifflo/BroadcastSpectrum.cs" Link="BroadcastSpectrum.cs" />
     <Compile Include="../../src/Rifflo/Media/AudioCompetition.cs" Link="AudioCompetition.cs" />
     <Compile Include="../../src/Rifflo/Media/PlaybackTransition.cs" Link="PlaybackTransition.cs" />
     <Compile Include="../../src/Rifflo/Media/TrackState.cs" Link="TrackState.cs" />
+    <Compile Include="../../src/Rifflo/Overlay/BroadcastChromaMatte.cs" Link="BroadcastChromaMatte.cs" />
+    <Compile Include="../../src/Rifflo/Overlay/BroadcastNativeWindow.cs" Link="BroadcastNativeWindow.cs" />
+    <Compile Include="../../src/Rifflo/Overlay/BroadcastWindow.cs" Link="BroadcastWindow.cs" />
     <Compile Include="../../src/Rifflo/Overlay/CaptionDrawing.cs" Link="CaptionDrawing.cs" />
     <Compile Include="../../src/Rifflo/Overlay/CaptionMarquee.cs" Link="CaptionMarquee.cs" />
     <Compile Include="../../src/Rifflo/Overlay/CaptionPanel.cs" Link="CaptionPanel.cs" />
@@ -21,6 +25,7 @@
     <Compile Include="../../src/Rifflo/Overlay/OverlayFrameClock.cs" Link="OverlayFrameClock.cs" />
     <Compile Include="../../src/Rifflo/Overlay/OverlayLayoutPanel.cs" Link="OverlayLayoutPanel.cs" />
     <Compile Include="../../src/Rifflo/Overlay/OverlayPlayback.cs" Link="OverlayPlayback.cs" />
+    <Compile Include="../../src/Rifflo/Overlay/OverlaySurface.cs" Link="OverlaySurface.cs" />
     <Compile Include="../../src/Rifflo/Overlay/OverlayWindow.cs" Link="OverlayWindow.cs" />
     <Compile Include="../../src/Rifflo/Overlay/PlacementMath.cs" Link="PlacementMath.cs" />
     <Compile Include="../../src/Rifflo/Overlay/SpectrumAnimation.cs" Link="SpectrumAnimation.cs" />
