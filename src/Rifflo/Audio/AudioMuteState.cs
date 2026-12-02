@@ -2,21 +2,38 @@ namespace Rifflo.Audio;
 
 internal sealed class AudioMuteState(Action changed)
 {
-    private const int Unknown = 0;
-    private const int Audible = 1;
-    private const int Muted = 2;
-    private int state;
+    private readonly object gate = new();
+    private bool? lastMute;
+    private long notificationRevision;
 
-    public void Initialize(bool muted)
+    public long BeginRead()
     {
-        // A callback may have arrived while the initial COM snapshot was being read.
-        Interlocked.CompareExchange(ref state, muted ? Muted : Audible, Unknown);
+        lock (gate)
+            return notificationRevision;
+    }
+
+    public bool CompleteRead(long revision, bool muted)
+    {
+        lock (gate)
+        {
+            // A poll can recover missed events. Prefer a notification that arrived during the read.
+            if (revision == notificationRevision)
+                lastMute = muted;
+            return lastMute ?? muted;
+        }
     }
 
     public void Notify(float volume, bool muted)
     {
-        int next = muted || volume == 0 ? Muted : Audible;
-        if (Interlocked.Exchange(ref state, next) != next)
+        bool next = muted || volume == 0;
+        bool needsRefresh;
+        lock (gate)
+        {
+            notificationRevision++;
+            needsRefresh = lastMute != next;
+            lastMute = next;
+        }
+        if (needsRefresh)
             changed();
     }
 }

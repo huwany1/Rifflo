@@ -16,6 +16,7 @@ internal static class SettingsWindowChecks
         try
         {
             CheckOptions(window);
+            CheckAutomaticPlayerName(window);
             CheckWorkArea(window);
             CheckShortWorkArea(window);
             CheckPlayerMenu(window);
@@ -60,6 +61,51 @@ internal static class SettingsWindowChecks
         {
             settings = changed;
             window.SetSettings(settings);
+        }
+    }
+
+    private static void CheckAutomaticPlayerName(SettingsWindow window)
+    {
+        const string automaticLabel = "自动选择";
+        const string executable = @"C:\Players\自动选择.exe";
+        const string overlappingLabel = "自动选择（播放器）";
+        var temporary = System.IO.Directory.CreateTempSubdirectory("RiffloPlayerChoice-");
+        try
+        {
+            var store = new SettingsStore(System.IO.Path.Join(temporary.FullName, "settings.json"));
+            window.SetSettings(store.Load());
+            window.SetSources([automaticLabel, overlappingLabel, executable]);
+            var choices = window.PreferredSource.Items.Cast<SourceOption>().ToArray();
+            Require(choices[0] == new SourceOption("", automaticLabel) &&
+                choices.Single(choice => choice.Id == executable).Name == executable &&
+                choices.Select(choice => choice.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() == choices.Length,
+                "Automatic selection and the real players must have distinct labels, including a player with the fallback label as its ID.");
+
+            window.OptionsUpdated += Persist;
+            try
+            {
+                foreach (var id in new[] { executable, automaticLabel, overlappingLabel, "" })
+                {
+                    window.PreferredSource.SelectedValue = id;
+                    Require(store.Load().PreferredSource == id, $"Choosing player [{id}] must persist exactly that choice.");
+                }
+            }
+            finally
+            {
+                window.OptionsUpdated -= Persist;
+            }
+
+            Console.WriteLine("PASS  Automatic selection and similarly named real players stay distinct and save their own IDs");
+
+            void Persist(AppSettings changed)
+            {
+                Require(store.Save(changed), "Could not save the temporary player preference.");
+                window.SetSettings(changed);
+            }
+        }
+        finally
+        {
+            temporary.Delete(recursive: true);
         }
     }
 

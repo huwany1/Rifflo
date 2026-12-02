@@ -21,6 +21,7 @@ function New-IsolatedBroadcastPackage([string]$PublishedExe, [string]$TestRoot) 
     }
     $hashes = foreach ($name in @($source.Name, 'Rifflo.dll', 'Rifflo.deps.json', 'Rifflo.runtimeconfig.json')) {
         $published = Join-Path $source.Directory.FullName $name
+        if ($name -ne $source.Name -and !(Test-Path -LiteralPath $published -PathType Leaf)) { continue }
         $staged = if ($name -eq $source.Name) { $executable } else { Join-Path $destination.FullName $name }
         $publishedHash = (Get-FileHash -LiteralPath $published -Algorithm SHA256).Hash
         $stagedHash = (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash

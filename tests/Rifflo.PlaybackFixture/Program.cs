@@ -172,6 +172,7 @@ internal static class Program
         string? openedFile = null;
         var audioDisconnected = false;
         string? lastToken = null;
+        long? commandAppliedAt = null;
         string? mediaError = null;
         bool applying = false;
         var reportPath = Path.ChangeExtension(controlPath, ".status.json");
@@ -183,6 +184,7 @@ internal static class Program
                 return;
 
             applying = true;
+            PlaybackCommand? command = null;
             try
             {
                 if (!File.Exists(controlPath))
@@ -190,13 +192,13 @@ internal static class Program
                     return;
                 }
 
-                var command = JsonSerializer.Deserialize<PlaybackCommand>(File.ReadAllText(controlPath), Json);
+                using (var stream = File.Open(controlPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    command = JsonSerializer.Deserialize<PlaybackCommand>(stream, Json);
                 if (command is null || command.Token == lastToken)
                 {
                     return;
                 }
 
-                lastToken = command.Token;
                 if (command.State == "exit")
                 {
                     window.Close();
@@ -263,6 +265,8 @@ internal static class Program
                         throw new InvalidDataException($"Invalid playback state {command.State}");
                 }
 
+                commandAppliedAt = Stopwatch.GetTimestamp();
+                lastToken = command.Token;
                 status.Text = $"{command.Title}  ·  {command.State}";
                 WriteReport();
             }
@@ -272,13 +276,22 @@ internal static class Program
             }
             catch (Exception error)
             {
+                if (command is not null)
+                {
+                    lastToken = command.Token;
+                    commandAppliedAt = null;
+                }
                 Volatile.Write(ref mediaError, error.ToString());
                 WriteReport();
             }
             finally { applying = false; }
         };
         var reporting = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
-        reporting.Tick += (_, _) => WriteReport();
+        reporting.Tick += (_, _) =>
+        {
+            if (!applying)
+                WriteReport();
+        };
         window.Closed += (_, _) =>
         {
             timer.Stop();
@@ -297,6 +310,7 @@ internal static class Program
                 pid = Environment.ProcessId,
                 requestedAumid = aumid,
                 token = lastToken,
+                commandAppliedAt,
                 audioDisconnected,
                 transportState = transport.PlaybackStatus.ToString(),
                 playbackState = player.PlaybackSession.PlaybackState.ToString(),
@@ -312,7 +326,7 @@ internal static class Program
                 File.WriteAllText(reportPath + ".tmp", JsonSerializer.Serialize(sample, Json));
                 File.Move(reportPath + ".tmp", reportPath, true);
             }
-            catch (IOException)
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
                 // The status reader may briefly still hold the old file open.
             }

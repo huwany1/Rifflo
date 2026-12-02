@@ -51,16 +51,21 @@ let watchdog;
 let lastMessage;
 
 const workers = navigator.serviceWorker;
-const registerOfflineShell = () => workers.register("/offline.js", { updateViaCache: "none" }).catch(() => {});
-let offlineRegistration = workers ? registerOfflineShell() : null;
+let offlineRegistrationPending = false;
+let nextOfflineRegistration = 0;
 
-function retryOfflineRegistration() {
-    if (!offlineRegistration || workers.controller) return;
-    // The service may have stopped before the first request for the worker reached it.
-    offlineRegistration = offlineRegistration.then(() => {
-        if (!workers.controller) return registerOfflineShell();
-    });
+function registerOfflineShell() {
+    if (!workers || workers.controller || offlineRegistrationPending) return;
+    const now = performance.now();
+    if (now < nextOfflineRegistration) return;
+
+    offlineRegistrationPending = true;
+    nextOfflineRegistration = now + 5000;
+    workers.register("/offline.js", { updateViaCache: "none" })
+        .catch(() => {})
+        .finally(() => { offlineRegistrationPending = false; });
 }
+registerOfflineShell();
 
 function disconnect(connection) {
     if (socket !== connection) return;
@@ -107,7 +112,6 @@ async function connect() {
     connection.onopen = () => {
         if (socket !== connection) return;
         connection.send("ready");
-        retryOfflineRegistration();
     };
     connection.onmessage = ({ data }) => {
         if (socket !== connection) return;
@@ -118,6 +122,8 @@ async function connect() {
         }
         lastMessage = Date.now();
         connection.send("ack");
+        // A healthy connection can outlast several failures to install the offline shell.
+        registerOfflineShell();
     };
     connection.onclose = connection.onerror = () => disconnect(connection);
 }

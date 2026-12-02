@@ -232,6 +232,16 @@ internal static class Program
             Require(veryLong.Width > shorter.Width * 2, $"{formattingMode} renders both fields beyond WPF's line limit");
             Check(shorter.Height, veryLong.Height, $"{formattingMode} keeps long fields on a single line", tolerance: 5);
             VerifyEndGlyph(veryLong, 160, 1);
+
+            var complexElement = "e" + new string('\u0308', 72);
+            var bounded = CaptionDrawing.Create(complexElement, "歌手 🎸", 20, Brushes.White, 1, formattingMode);
+            var replacement = CaptionDrawing.Create("\uFFFD", "歌手 🎸", 20, Brushes.White, 1, formattingMode);
+            Check(replacement.Width, bounded.Width, $"{formattingMode} bounds one unusually complex text element");
+            Check(replacement.Height, bounded.Height, $"{formattingMode} keeps the remaining caption at its natural height");
+
+            var withEnding = CaptionDrawing.Create(complexElement + " Visible ending", "", 20, Brushes.White, 1, formattingMode);
+            Require(withEnding.Width > bounded.Width, $"{formattingMode} keeps the text after the replaced element");
+            VerifyEndGlyph(withEnding, 160, 1);
         }
 
         const string stackedMarks = "A\u0301\u0308\u0305\u0301\u0308\u0305\u0301\u0308\u0305";
@@ -644,7 +654,7 @@ internal static class Program
             var limit = OverlayLayoutPanel.WorkAreaContentSize(work, new Size(26, 17), reserveDefaultMargin: true);
             var caption = new CaptionPanel();
             caption.SetAppearance(36, Brushes.White);
-            caption.SetTrack("A" + new string('\u0301', 100) + " song", "Artist");
+            caption.SetTrack("A" + new string('\u0301', 48) + " song", "Artist");
             var spectrum = new SpectrumView();
             var layout = new OverlayLayoutPanel(caption, spectrum);
             layout.SetLayout(direction);

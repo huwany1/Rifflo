@@ -108,8 +108,7 @@ try {
 
     $project = Join-Path $Repo 'tests\Rifflo.BrowserTreeProbe\BrowserTreeAudioProbe.csproj'
     $probeBuild = Join-Path $script:tempDir 'browser-probe'
-    $probeIntermediate = Join-Path $script:tempDir 'obj'
-    & $Sdk build $project -c Release -o $probeBuild "-p:BaseIntermediateOutputPath=$probeIntermediate\" "-p:RiffloPublishDirectory=$release" --nologo
+    & $Sdk build $project -c Release -o $probeBuild --artifacts-path (Join-Path $script:tempDir 'browser-probe-build') --nologo
     if ($LASTEXITCODE) { throw 'Unable to build the independently metered browser tree probe.' }
 
     $edgePath = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'
@@ -146,9 +145,10 @@ try {
     $null = Wait-Observation 'process-tree probe packets arrive' {
         if (Test-Path -LiteralPath $raw) { Get-Content -LiteralPath $raw -Tail 1 | ConvertFrom-Json }
     } { param($s) $s.packets -gt 0 -and $s.lowAmplitude -gt 0.002 } 8
+    $releaseHashes = Get-RiffloReleaseHashes $script:exe
     Save-Evidence 'environment.json' @{
         osVersion = [Environment]::OSVersion.VersionString; browserVersion = (Get-Item -LiteralPath $edgePath).VersionInfo.ProductVersion
-        exe = $script:exe; dllHash = (Get-FileHash -LiteralPath (Join-Path $release 'Rifflo.dll')).Hash
+        exe = $script:exe; exeHash = $releaseHashes.executable; dllHash = $releaseHashes.dll
         browserRootPid = $browser.Id; rawProbePid = $probe.Id; riffloPid = $script:rifflo.Id; selectedAumid = $selected.sourceAppUserModelId; baseline = $baseline
     }
     Read-Phase 'low-only' $lowPage $null

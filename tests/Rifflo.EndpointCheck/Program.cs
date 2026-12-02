@@ -98,7 +98,7 @@ try
 
             try
             {
-                using var stream = File.OpenRead(report);
+                using var stream = File.Open(report, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 var status = await JsonSerializer.DeserializeAsync<FixtureStatus>(stream, json);
                 playbackError = status?.Error;
                 if (status?.AudioDeviceId != endpoint.Id || status.PlaybackState != "Playing")

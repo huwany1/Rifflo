@@ -191,14 +191,22 @@ function Invoke-Edge {
 }
 
 function Invoke-Fixtures {
-    $player = Start-PlaybackFixture 'Target'
-    $other = Start-PlaybackFixture 'Interference'
-    Set-Playback $player 'Rifflo Fixture 200 Hz' 'low.wav'
-    Set-Playback $other 'Rifflo Fixture Intermittent 6000 Hz' 'intermittent-high.wav'
+    $slotSuffix = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $player = Start-PlaybackFixture "Target$slotSuffix"
+    $other = Start-PlaybackFixture "Interference$slotSuffix"
+    $targetTitle = 'Rifflo Fixture 200 Hz'
+    $interferenceTitle = 'Rifflo Fixture Intermittent 6000 Hz'
+    Set-Playback $player $targetTitle 'low.wav'
+    Set-Playback $other $interferenceTitle 'intermittent-high.wav'
     $sm = Wait-Observation 'two system media sessions' {
         $gsm = Get-PlaybackSessions
-        @($gsm.sessions | Where-Object sourceAppUserModelId -like 'Rifflo.Verification.*')
-    } { param($rows) @($rows).Count -eq 2 }
+        $gsm.sessions | Where-Object { $_.sourceAppUserModelId -in $player.aumid, $other.aumid }
+    } {
+        param($rows)
+        @($rows).Count -eq 2 -and
+            @($rows | Where-Object { $_.sourceAppUserModelId -eq $player.aumid -and $_.title -eq $targetTitle -and $_.status -eq 'Playing' }).Count -eq 1 -and
+            @($rows | Where-Object { $_.sourceAppUserModelId -eq $other.aumid -and $_.title -eq $interferenceTitle -and $_.status -eq 'Playing' }).Count -eq 1
+    }
     $observations = @(for ($n = 0; $n -lt 10; $n++) {
         Get-ControlledAudio -ProcessIds @($player.process.Id, $other.process.Id)
         Start-Sleep -Milliseconds 800
@@ -694,13 +702,14 @@ try {
         Initialize-DesktopInspection
     }
     $os = Get-CimInstance Win32_OperatingSystem
+    $releaseHashes = if ($Mode -ne 'Fixtures') { Get-RiffloReleaseHashes $script:publishedExe }
     Save-Evidence 'environment.json' ([pscustomobject]@{
         utc = [DateTimeOffset]::UtcNow.ToString('O'); os = $os.Caption; build = $os.BuildNumber
         osArchitecture = $os.OSArchitecture; logicalProcessorCount = [Environment]::ProcessorCount
         interactiveSessionId = (Get-Process -Id $PID).SessionId; powershellVersion = $PSVersionTable.PSVersion.ToString()
         isolatedSettingsPath = $script:settingsPath
-        releaseSha256 = if ($Mode -ne 'Fixtures') { (Get-FileHash -LiteralPath $script:publishedExe -Algorithm SHA256).Hash } else { $null }
-        releaseDllSha256 = if ($Mode -ne 'Fixtures') { (Get-FileHash -LiteralPath (Join-Path (Split-Path $script:publishedExe) 'Rifflo.dll') -Algorithm SHA256).Hash } else { $null }
+        releaseSha256 = if ($releaseHashes) { $releaseHashes.executable }
+        releaseDllSha256 = if ($releaseHashes) { $releaseHashes.dll }
         releaseVersion = if ($Mode -ne 'Fixtures') { (Get-Item -LiteralPath $script:publishedExe).VersionInfo.ProductVersion } else { $null }
         releasePath = if ($Mode -ne 'Fixtures') { $script:publishedExe } else { $null }
         testExecutablePath = if ($Mode -ne 'Fixtures') { $script:exe } else { $null }

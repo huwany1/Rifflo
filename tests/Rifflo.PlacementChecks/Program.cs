@@ -133,6 +133,8 @@ finally
     temporary.Delete();
 }
 
+SettingsInstanceIdentityChecks.Run();
+
 if (args.Contains("--desktop-layout"))
     DesktopProbe.Print();
 

@@ -10,6 +10,7 @@ internal sealed class BroadcastSpectrum
     private float[] _bands = [];
     private float[] _fadeFrom = [];
     private long? _fadeStartedAt;
+    private bool _resumeSignalSeen;
 
     public BroadcastPlayback Playback { get; private set; }
     public ReadOnlySpan<float> Bands => _bands;
@@ -21,6 +22,7 @@ internal sealed class BroadcastSpectrum
 
         Playback = playback;
         _bands.CopyTo(_fadeFrom, 0);
+        _resumeSignalSeen = false;
         // Resume an interrupted fade even if the live source has no current bands.
         _fadeStartedAt = playback == BroadcastPlayback.Paused ||
             (playback == BroadcastPlayback.Playing && Array.Exists(_fadeFrom, static level => level > 0)) ? now : null;
@@ -50,35 +52,45 @@ internal sealed class BroadcastSpectrum
             Array.Clear(_bands);
             Array.Clear(_fadeFrom);
             _fadeStartedAt = null;
+            _resumeSignalSeen = false;
             return false;
         }
 
-        if (Playback == BroadcastPlayback.Playing && _fadeStartedAt is null)
+        var pausing = Playback == BroadcastPlayback.Paused;
+        if (!pausing && !_resumeSignalSeen)
         {
             foreach (var level in levels)
             {
                 if (level <= 0)
                     continue;
+
+                // An interrupted pause can decay before the actual audio becomes available.
+                UpdateFade(levels, fadeToSilence: true, ResumeFadeSeconds, now);
+                _bands.CopyTo(_fadeFrom, 0);
                 _fadeStartedAt = now;
+                _resumeSignalSeen = true;
                 break;
             }
         }
 
+        return UpdateFade(levels, pausing || !_resumeSignalSeen, pausing ? PauseFadeSeconds : ResumeFadeSeconds, now);
+    }
+
+    private bool UpdateFade(ReadOnlySpan<float> levels, bool fadeToSilence, double seconds, long now)
+    {
         if (_fadeStartedAt is not { } startedAt)
             return false;
 
-        var pausing = Playback == BroadcastPlayback.Paused;
-        var progress = Math.Clamp(Stopwatch.GetElapsedTime(startedAt, now).TotalSeconds /
-            (pausing ? PauseFadeSeconds : ResumeFadeSeconds), 0, 1);
+        var progress = Math.Clamp(Stopwatch.GetElapsedTime(startedAt, now).TotalSeconds / seconds, 0, 1);
         var mix = (float)(progress * progress * (3 - 2 * progress));
         var hasLevels = false;
         for (var index = 0; index < _bands.Length; index++)
         {
-            var target = pausing ? 0 : levels[index];
+            var target = fadeToSilence ? 0 : levels[index];
             _bands[index] = _fadeFrom[index] * (1 - mix) + target * mix;
             hasLevels |= _bands[index] > 0;
         }
 
-        return progress < 1 && (!pausing || hasLevels);
+        return progress < 1 && (!fadeToSilence || hasLevels);
     }
 }

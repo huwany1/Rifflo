@@ -19,9 +19,10 @@ $script:exe = (Resolve-Path (Join-Path $PublishDirectory 'Rifflo.exe')).Path
 $null = Assert-RiffloLaunchShell $script:exe
 $EvidenceDirectory = [IO.Path]::GetFullPath($EvidenceDirectory)
 New-Item -ItemType Directory -Path $EvidenceDirectory -Force | Out-Null
+Remove-Item -LiteralPath (Join-Path $EvidenceDirectory 'error.json'), (Join-Path $EvidenceDirectory 'environment-limit.json') -ErrorAction SilentlyContinue
 $fixtureProject = Join-Path $repo 'tests\Rifflo.PlaybackFixture\Rifflo.PlaybackFixture.csproj'
 $script:fixture = Join-Path (Split-Path $fixtureProject) 'bin\Release\net10.0-windows10.0.26100.0\Rifflo.PlaybackFixture.exe'
-if (!(Test-Path -LiteralPath $script:fixture)) {
+if ($Mode -eq 'Fixture' -or !(Test-Path -LiteralPath $script:fixture)) {
     $dotnet = Join-Path $repo '.tools\dotnet\dotnet.exe'
     if (!(Test-Path -LiteralPath $dotnet)) { $dotnet = (Get-Command dotnet).Source }
     & $dotnet build $fixtureProject -c Release --nologo
@@ -31,6 +32,7 @@ $script:tempDir = Join-Path ([IO.Path]::GetTempPath()) ('RiffloVerification-' + 
 New-Item -ItemType Directory -Path $script:tempDir -Force | Out-Null
 $script:ownedProcesses = [Collections.Generic.List[Diagnostics.Process]]::new()
 $script:assertions = [Collections.Generic.List[object]]::new()
+$timingLimits = [Collections.Generic.List[object]]::new()
 $commands = [Collections.Generic.List[object]]::new()
 $script:settingsPath = Join-Path $script:tempDir 'settings.json'
 $script:diagPath = Join-Path $script:tempDir 'diagnostics.json'
@@ -91,6 +93,17 @@ function Wait-Release([string]$Title, [bool]$Visible = $true, [bool]$Capturing =
     } 13
 }
 
+function Test-SilentSpectrum([object]$Sample) {
+    $layout = $Sample.overlayLayout.spectrum
+    $bars = $Sample.renderedBarHeights
+    if (!$layout -or $layout.width -le 0 -or $layout.height -le 0 -or !$bars.Count -or !$Sample.bands.Count) { return $false }
+
+    # The desktop spectrum uses six-DIP bars with two-DIP gaps and scales them to its arranged width.
+    $minimum = [math]::Min([double]$layout.height, 6.0 * ([double]$layout.width / (8 * $bars.Count - 2)))
+    $nonMinimumBars = @($bars | Where-Object { [math]::Abs($_ - $minimum) -gt 0.001 })
+    ($Sample.bands | Measure-Object -Maximum).Maximum -le 0.001 -and $nonMinimumBars.Count -eq 0
+}
+
 function Check-Visibility([string]$Label, [long]$Start, [long]$End) {
     $records = @(Read-Lines $windowsPath)
     $watchingCurrentProcess = @($records | Where-Object { $_['watchingPid'] -eq $release.Id }).Count -gt 0
@@ -105,11 +118,26 @@ function Check-Visibility([string]$Label, [long]$Start, [long]$End) {
         }
 }
 
-function Check-Switch([string]$Label, [long]$Start, $Before, $After, [int]$ExpectedBandSide = 0) {
+function Test-InTransitionWindow([string]$Label, [object]$Transition, [long]$ActionTimestamp) {
+    $elapsed = if ($null -ne $Transition) {
+        ($ActionTimestamp - $Transition.observedAt) * 1000 / [Diagnostics.Stopwatch]::Frequency
+    }
+    if ($null -ne $elapsed -and $elapsed -ge 0 -and $elapsed -lt 300) { return $true }
+
+    $timingLimits.Add([ordered]@{ check = $Label; millisecondsFromObservedTransition = $elapsed; actionTimestamp = $ActionTimestamp; transition = $Transition })
+    Write-Warning "UNVERIFIED: '$Label' did not exercise the 300 ms transition window."
+    return $false
+}
+
+function Check-Switch([string]$Label, [long]$Start, $Before, $After, [int]$ExpectedBandSide = 0, $PlayingCommand) {
     $end = [Diagnostics.Stopwatch]::GetTimestamp()
-    Check-Visibility $Label $Start $end
     $trace = @(Read-Lines $tracePath)
     $events = @($trace | Where-Object { $_.stopwatchTimestamp -ge $Start -and $_.stopwatchTimestamp -le $end })
+    if ($PlayingCommand) {
+        $firstInterim = $events | Where-Object { $_.kind -eq 'MediaObserved' -and $_['isTransition'] } | Select-Object -First 1
+        if (!(Test-InTransitionWindow $Label $firstInterim $PlayingCommand.commandAppliedAt)) { return }
+    }
+    Check-Visibility $Label $Start $end
     $oldOpen = $trace | Where-Object { $_.kind -eq 'AudioNativeOpened' -and $_.stopwatchTimestamp -lt $Start } | Select-Object -Last 1
     $newOpens = @($events | Where-Object kind -eq 'AudioNativeOpened')
     $resumed = $events | Where-Object kind -eq 'AudioResumeVerified' | Select-Object -Last 1
@@ -169,9 +197,9 @@ function Check-Switch([string]$Label, [long]$Start, $Before, $After, [int]$Expec
 }
 
 function Set-Transition([object]$Player, [string]$Title, [string]$Tone) {
-    Set-Playback $Player $Title $Tone 'stopped'
-    Set-Playback $Player $Title $Tone 'changing'
-    Set-Playback $Player $Title $Tone 'playing'
+    Set-Playback $Player $Title $Tone 'stopped' -PollMilliseconds 10
+    Set-Playback $Player $Title $Tone 'changing' -PollMilliseconds 10
+    Set-Playback $Player $Title $Tone 'playing' -PollMilliseconds 10 -PassThru
 }
 
 function Wait-TraceTransition([long]$Start) {
@@ -217,9 +245,11 @@ function Invoke-ExitBoundary([object]$Player) {
     $exitEvents = @(Read-Lines $tracePath | Where-Object { $_.stopwatchTimestamp -ge $exitRequested })
     $oldClosed = $exitEvents | Where-Object { $_.kind -eq 'AudioNativeClosed' -and $_['processId'] -eq $Player.process.Id } | Select-Object -First 1
     $removed = $exitEvents | Where-Object { $_.kind -eq 'MediaApplied' -and [string]::IsNullOrEmpty($_['source']) } | Select-Object -First 1
-    Add-Assertion 'fixture exits during transition and releases the recorder and title' `
-        ($null -ne $oldClosed -and $null -ne $removed -and ($exitRequested - $transition.observedAt) * 1000 / [Diagnostics.Stopwatch]::Frequency -lt 300) `
-        @{ previousCapture = $baseline.audioMatch; closed = $oldClosed; removed = $removed; last = $inactive }
+    if (Test-InTransitionWindow 'fixture exits during transition' $transition $exitRequested) {
+        Add-Assertion 'fixture exits during transition and releases the recorder and title' `
+            ($null -ne $oldClosed -and $null -ne $removed) `
+            @{ previousCapture = $baseline.audioMatch; closed = $oldClosed; removed = $removed; last = $inactive }
+    }
 
     $restarted = Start-PlaybackFixture 'Switch'
     Set-Playback $restarted 'After source restart' 'switch-high.wav'
@@ -260,9 +290,10 @@ function Invoke-ManualControls([object]$Player) {
     Invoke-Uia $hide
     Set-Playback $Player 'Manual control high' 'switch-high.wav'
     $hidden = Wait-Release 'Manual control high' $false $false
-    Add-Assertion 'manual hiding during transition survives new Playing' `
-        (($hideAt - $transition.observedAt) * 1000 / [Diagnostics.Stopwatch]::Frequency -lt 300 -and !$hidden.visible -and !$hidden.capturing) `
-        @{ transition = $transition; hidden = $hidden }
+    if (Test-InTransitionWindow 'manual hiding during transition' $transition $hideAt) {
+        Add-Assertion 'manual hiding during transition survives new Playing' `
+            (!$hidden.visible -and !$hidden.capturing) @{ transition = $transition; hidden = $hidden }
+    }
     Invoke-RiffloTray '恢复悬浮窗'
     Wait-Release 'Manual control high' | Out-Null
 
@@ -276,9 +307,9 @@ function Invoke-ManualControls([object]$Player) {
         Set-Playback $Player 'Manual control resumed' 'switch-high.wav'
         $off = Wait-Release 'Manual control resumed' $true $false
         $preserved = if ($control -eq 'SpectrumEnabled') { !$off.spectrumVisible } else { $off.spectrumMode -eq 'ManualPreset' }
-        Add-Assertion "$control disabled during transition stays off after new Playing" `
-            (($changed - $transition.observedAt) * 1000 / [Diagnostics.Stopwatch]::Frequency -lt 300 -and $preserved) `
-            @{ transition = $transition; sample = $off }
+        if (Test-InTransitionWindow "$control disabled during transition" $transition $changed) {
+            Add-Assertion "$control disabled during transition stays off after new Playing" $preserved @{ transition = $transition; sample = $off }
+        }
         $toggle.Toggle()
         Wait-Release 'Manual control resumed' | Out-Null
     }
@@ -291,10 +322,11 @@ function Invoke-ManualControls([object]$Player) {
     $shutdown = @(Read-Lines $tracePath | Where-Object { $_.stopwatchTimestamp -ge $quitAt })
     $stopped = $shutdown | Where-Object kind -EQ 'AppStopped' | Select-Object -First 1
     $closed = $shutdown | Where-Object kind -EQ 'AudioNativeClosed' | Select-Object -First 1
-    Add-Assertion 'tray exit during transition stops workers and closes the connection normally' `
-        (($quitAt - $transition.observedAt) * 1000 / [Diagnostics.Stopwatch]::Frequency -lt 300 -and $release.ExitCode -eq 0 -and
-            $null -ne $stopped -and $stopped.workersStopped -and $null -ne $closed) `
-        @{ transition = $transition; exitCode = $release.ExitCode; stopped = $stopped; closed = $closed }
+    if (Test-InTransitionWindow 'tray exit during transition' $transition $quitAt) {
+        Add-Assertion 'tray exit during transition stops workers and closes the connection normally' `
+            ($release.ExitCode -eq 0 -and $null -ne $stopped -and $stopped.workersStopped -and $null -ne $closed) `
+            @{ transition = $transition; exitCode = $release.ExitCode; stopped = $stopped; closed = $closed }
+    }
 }
 
 try {
@@ -318,10 +350,11 @@ try {
             param($w) [bool]@($w | Where-Object { $_['title'] -eq 'Rifflo 设置' -and $_['visible'] }).Count
         } 8 | Out-Null
     }
+    $releaseHashes = Get-RiffloReleaseHashes $script:exe
     Save-Evidence 'environment.json' @{
         osVersion = [Environment]::OSVersion.VersionString; releasePath = $script:exe; releasePid = $release.Id
-        releaseExeSha256 = (Get-FileHash -LiteralPath $script:exe).Hash
-        releaseDllSha256 = (Get-FileHash -LiteralPath (Join-Path (Split-Path $script:exe) 'Rifflo.dll')).Hash
+        releaseExeSha256 = $releaseHashes.executable
+        releaseDllSha256 = $releaseHashes.dll
         source = $source; mode = $Mode; frameRate = $FrameRate; settingsOpen = !$SettingsClosed
         stopwatchFrequency = [Diagnostics.Stopwatch]::Frequency
     }
@@ -336,25 +369,24 @@ try {
             @{ name = 'high-to-low'; title = 'Switch 200 Hz'; file = 'switch-low.wav'; side = -1 }
         )) {
             $start = Mark $case.name $case.title
-            Set-Transition $player $case.title $case.file
+            $playingCommand = Set-Transition $player $case.title $case.file
             $first = Wait-Release $case.title
             $settled = Wait-Observation "$($case.name) settled bars" { Read-JsonSnapshot $script:diagPath } {
                 param($s) $s.unixTimeMs -gt $first.unixTimeMs -and $s.visible -and $s.capturing
             }
-            Check-Switch $case.name $start $before $settled $case.side
+            Check-Switch $case.name $start $before $settled $case.side -PlayingCommand $playingCommand
             $before = $settled
         }
         $start = Mark 'low-to-silent' 'zero-valued PCM'
-        Set-Transition $player 'Switch Silence' 'switch-silence.wav'
+        $playingCommand = Set-Transition $player 'Switch Silence' 'switch-silence.wav'
         $first = Wait-InactiveRelease 'playing zero-valued PCM keeps an open recorder' {
             param($s) $s.title -ceq 'Switch Silence' -and $s.state -eq 'Playing' -and $s.visible -and $s.captureRunning
         }
         $silence = Wait-Observation 'silent signal bars settle to zero' { Read-JsonSnapshot $script:diagPath } {
             param($s) $s.unixTimeMs -gt $first.unixTimeMs -and $s.visible -and $s.captureRunning -and
-                ($s.bands | Measure-Object -Maximum).Maximum -le 0.001 -and
-                ($s.renderedBarHeights | Measure-Object -Maximum).Maximum -le 6.001
+                (Test-SilentSpectrum $s)
         } 8
-        Check-Switch 'low-to-silent' $start $before $silence
+        Check-Switch 'low-to-silent' $start $before $silence -PlayingCommand $playingCommand
         Add-Assertion 'zero-valued PCM keeps capture and quiet bars' ($silence.spectrumMode -in 'Muted', 'Live') $silence
         $stop = Mark 'repeated-stop' 'alternating Stopped and Changing across 300 ms'
         1..4 | ForEach-Object {
@@ -368,9 +400,12 @@ try {
         $firstInterim = Read-Lines $tracePath | Where-Object {
             $_.kind -eq 'MediaObserved' -and $_['isTransition'] -and $_.stopwatchTimestamp -ge $stop
         } | Select-Object -First 1
-        $elapsed = if ($firstInterim) { Measure-Time $firstInterim.observedAt $hidden }
-        Add-Assertion 'repeated stop cannot extend the window deadline' ($null -ne $elapsed -and $elapsed -ge 295 -and $elapsed -lt 415) `
-            @{ millisecondsFromFirstInterim = $elapsed; firstInterim = $firstInterim; stopped = $stopped }
+        $hiddenTrace = Read-Lines $tracePath | Where-Object {
+            $_.kind -eq 'WindowVisibility' -and $_['window'] -eq 'real' -and !$_['real'] -and $_.stopwatchTimestamp -ge $stop
+        } | Select-Object -First 1
+        $elapsed = if ($firstInterim) { Measure-Time $firstInterim.observedAt $hiddenTrace }
+        Add-Assertion 'repeated stop cannot extend the window deadline' ($null -ne $hidden -and $null -ne $elapsed -and $elapsed -ge 295 -and $elapsed -lt 415) `
+            @{ millisecondsFromFirstInterim = $elapsed; firstInterim = $firstInterim; hidden = $hidden; stopped = $stopped }
         $player = Invoke-ExitBoundary $player
         Invoke-HandoffBoundary $player
         if ($ExerciseControls) { Invoke-ManualControls $player }
@@ -451,6 +486,10 @@ try {
     if ($watcher -and !$watcher.WaitForExit(3000)) { Stop-TestProcess $watcher }
     Save-Evidence 'commands.json' $commands.ToArray()
     Save-Evidence 'assertions.json' $script:assertions.ToArray()
+    if ($timingLimits.Count) {
+        Save-Evidence 'environment-limit.json' $timingLimits.ToArray()
+        if ($exitCode -eq 0) { $exitCode = 2 }
+    }
     if (@($script:assertions | Where-Object { !$_.passed }).Count -gt 0) { $exitCode = 1 }
     $safeTempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)
     $verified = (Resolve-Path -LiteralPath $script:tempDir).Path

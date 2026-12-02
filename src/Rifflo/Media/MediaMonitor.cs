@@ -312,15 +312,20 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
 
     private bool RecoverSubscriptions(Session session, long observedAt)
     {
-        bool recoveredPlayback = !session.PlaybackSubscribed && SubscribePlayback(session);
-        if (recoveredPlayback)
-            RefreshPlayback(session, observedAt);
+        bool refreshPlayback = !session.PlaybackSubscribed;
+        bool reopened = false;
+        if (refreshPlayback)
+        {
+            SubscribePlayback(session);
+            // A readable session can still reject its change notification registration.
+            reopened = RefreshPlayback(session, observedAt);
+        }
 
         bool recoveredMetadata = !session.MetadataSubscribed && SubscribeMetadata(session);
-        if (recoveredMetadata)
+        if (reopened || recoveredMetadata)
             ReadMetadata(session);
 
-        return recoveredPlayback || recoveredMetadata;
+        return refreshPlayback || recoveredMetadata;
     }
 
     private void ScheduleSessionRecovery(Session session)
@@ -341,10 +346,20 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
                 return;
 
             StopSessionRecovery(session);
-            bool recovered = RecoverSource(session);
-            recovered |= RecoverSubscriptions(session, observedAt);
+            bool shouldPublish = RecoverSource(session);
+            bool wasClosed = session.State == PlayState.Closed;
+            shouldPublish |= RecoverSubscriptions(session, observedAt);
+            if (wasClosed != (session.State == PlayState.Closed))
+                RefreshCurrent();
+            if (!session.MetadataSubscribed && !session.NeedsMetadataOnReopen && session.Pending is null &&
+                session.MetadataRetryTimer is null && session.MetadataReads.Count < MaximumPendingMetadataReads)
+            {
+                // Periodic reads can follow track changes while the properties event is unavailable.
+                ReadMetadata(session, polling: true);
+                shouldPublish = true;
+            }
             ScheduleSessionRecovery(session);
-            if (recovered)
+            if (shouldPublish)
                 PublishSelection(observedAt);
         }), null, session.SessionRecoveryDelay, Timeout.Infinite);
         session.SessionRecoveryTimer = retry;
@@ -400,10 +415,17 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             return;
         }
 
-        // GSMTC can return a different WinRT object for the system-current session. Its app
-        // identity only tells us which tracked session is current when the app has exactly one.
-        currentId = sessions.TryGetValue(current, out var tracked) ? tracked.Id :
-            MediaSelection.FindUniqueSource(sessions.Values.Select(session => session.Candidate), ReadSource(current));
+        if (sessions.TryGetValue(current, out var tracked))
+        {
+            currentId = tracked.State == PlayState.Closed ? null : tracked.Id;
+            return;
+        }
+
+        // A separate WinRT wrapper can identify an open session by app ID when only one is open.
+        var projected = MediaSelection.FindUniqueSource(sessions.Values.Where(session => session.State != PlayState.Closed)
+            .Select(session => session.Candidate), ReadSource(current));
+        currentId = projected.HasValue && (!TryReadPlayback(current, out var playback) || playback != PlayState.Closed)
+            ? projected : null;
     }
 
     private T ReadSessionManager<T>(Func<SessionManager, T> read)
@@ -414,20 +436,43 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
 
     private void PlaybackInfoChanged(MediaSession sender, PlaybackInfoChangedEventArgs args) => PostTimed(observedAt =>
     {
-        if (!sessions.TryGetValue(sender, out var session))
-            return;
-
-        RefreshPlayback(session, observedAt);
-        RecoverSource(session);
-        PublishSelection(observedAt);
+        if (sessions.TryGetValue(sender, out var session))
+            RefreshPlaybackSelection(session, observedAt);
     });
 
-    private void RefreshPlayback(Session session, long observedAt)
+    private void RefreshPlaybackSelection(Session session, long observedAt)
     {
+        bool wasClosed = session.State == PlayState.Closed;
+        if (RefreshPlayback(session, observedAt))
+            ReadMetadata(session);
+        if (!RecoverSource(session) && wasClosed != (session.State == PlayState.Closed))
+            RefreshCurrent();
+        PublishSelection(observedAt);
+    }
+
+    private bool RefreshPlayback(Session session, long observedAt)
+    {
+        bool reopened = false;
         if (TryReadPlayback(session.Handle, out var state))
         {
             ResetPlaybackRetry(session);
             session.State = state;
+            if (state == PlayState.Closed && !session.NeedsMetadataOnReopen)
+            {
+                // A reused registration must not inherit the captions or reads from before it closed.
+                session.NeedsMetadataOnReopen = true;
+                session.Generation.Begin();
+                CancelMetadata(session);
+                StopMetadataDisplayExpiry(session);
+                session.MetadataRefreshPending = session.MetadataReadFailed = false;
+                session.Title = session.Artist = "";
+                session.LastCaption = ("", "");
+            }
+            else if (session.NeedsMetadataOnReopen && state is PlayState.Playing or PlayState.Paused)
+            {
+                session.NeedsMetadataOnReopen = false;
+                reopened = true;
+            }
         }
         else
         {
@@ -442,6 +487,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             ScheduleMetadataRetry(session);
         else
             StopMetadataRetry(session);
+        return reopened;
     }
 
     private void SchedulePlaybackRetry(Session session, TimeSpan grace)
@@ -460,9 +506,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
                 return;
 
             StopPlaybackRetry(session);
-            RefreshPlayback(session, observedAt);
-            RecoverSource(session);
-            PublishSelection(observedAt);
+            RefreshPlaybackSelection(session, observedAt);
         }), null, delay, Timeout.Infinite);
         session.PlaybackRetryTimer = retry;
         session.PlaybackRetryDelay = Math.Min(session.PlaybackRetryDelay * 2, MaximumPlaybackRetryDelay);
@@ -492,11 +536,15 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         }
     });
 
-    private void ReadMetadata(Session session, bool retry = false)
+    private void ReadMetadata(Session session, bool retry = false, bool polling = false)
     {
-        if (ReferenceEquals(session, browserSession))
+        if (session.NeedsMetadataOnReopen)
+            return;
+
+        if (!polling && ReferenceEquals(session, browserSession))
             InvalidateBrowserOwner();
 
+        session.IsPollingMetadata = polling;
         StopMetadataRetry(session);
         if (!retry)
             session.MetadataRetryDelay = InitialMetadataRetryDelay;
@@ -597,6 +645,9 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         if (!IsCurrentMetadata(session, generation))
             return;
 
+        bool verifyOwner = session.IsPollingMetadata && ReferenceEquals(session, browserSession);
+        var previousCaption = (session.Title, session.Artist);
+        long previousRevision = session.CaptionIdentity.Revision;
         StopMetadataDisplayExpiry(session);
         session.Pending = null;
         session.MetadataReadFailed = false;
@@ -606,8 +657,11 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         {
             session.CaptionIdentity.Observe(session.LastCaption == (title, artist), album, number);
             session.LastCaption = (title, artist);
-            RecoverSource(session);
         }
+        if (verifyOwner && (previousCaption != (title, artist) || previousRevision != session.CaptionIdentity.Revision))
+            InvalidateBrowserOwner();
+        if (title.Length != 0)
+            RecoverSource(session);
         PublishSelection(observedAt);
     }
 
@@ -653,6 +707,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         session.MetadataDisplayTimer?.Dispose();
         session.MetadataDisplayTimer = null;
         session.MetadataPendingSince = null;
+        session.IsPollingMetadata = false;
     }
 
     private void PublishSelection(long observedAt)
@@ -702,7 +757,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             : ordinaryEdgeSessionCount != 1 ? "MultiplePublicEdgeSessions"
             : session.Id != currentId ? "PublicEdgeSessionNotCurrent"
             : session.PlaybackFailureSince is not null ? "PublicEdgePlaybackUnavailable"
-            : session.State != PlayState.Playing || session.MetadataPendingSince is not null || session.Title.Length == 0
+            : session.State != PlayState.Playing || session.MetadataBlocksBrowserOwnership || session.Title.Length == 0
                 ? "PublicEdgeMetadataNotCurrent"
             : !WindowsNowPlayingEdge.IsAvailable ? "UnsupportedNowPlayingVersion"
             : null;
@@ -818,7 +873,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     private bool PublicBrowserSelectionIsCurrent(Session session, MediaSession handle)
     {
         if (manager is null || !Equals(session.Handle, handle) ||
-            selectedId != session.Id || currentId != session.Id || session.MetadataPendingSince is not null ||
+            selectedId != session.Id || currentId != session.Id || session.MetadataBlocksBrowserOwnership ||
             session.State != PlayState.Playing)
             return false;
 
@@ -1103,7 +1158,10 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         public string Artist { get; set; } = "";
         public (string Title, string Artist) LastCaption { get; set; } = ("", "");
         public MetadataRead? Pending { get; set; }
+        public bool NeedsMetadataOnReopen { get; set; }
         public long? MetadataPendingSince { get; set; }
+        public bool IsPollingMetadata { get; set; }
+        public bool MetadataBlocksBrowserOwnership => MetadataPendingSince is not null && (!IsPollingMetadata || MetadataReadFailed);
         public Timer? MetadataDisplayTimer { get; set; }
         public Timer? MetadataRetryTimer { get; set; }
         public int MetadataRetryDelay { get; set; } = InitialMetadataRetryDelay;

@@ -8,6 +8,8 @@ internal sealed record CaptionDrawing(DrawingGroup Drawing, double Width, double
 {
     // WPF's line formatter limits the number of UTF-16 code units in a single line.
     private const int FormattingChunkLength = 8192;
+    // Bound the shaping work for one text element before handing it to WPF.
+    private const int MaxTextElementLength = 64;
     private const double SeparatorPadding = 6;
     private static readonly FontFamily Family = new("Segoe UI");
 
@@ -46,8 +48,9 @@ internal sealed record CaptionDrawing(DrawingGroup Drawing, double Width, double
             var typeface = new Typeface(Family, FontStyles.Normal, weight, FontStretches.Normal);
             for (var start = 0; start < value.Length;)
             {
-                var length = GetChunkLength(value.AsSpan(start));
-                var text = new FormattedText(value.Substring(start, length), CultureInfo.CurrentUICulture,
+                var length = GetChunkLength(value.AsSpan(start), out var replace);
+                var chunk = replace ? "\uFFFD" : value.Substring(start, length);
+                var text = new FormattedText(chunk, CultureInfo.CurrentUICulture,
                     FlowDirection.LeftToRight, typeface, fontSize, foreground, null,
                     formattingMode, pixelsPerDip) { Trimming = TextTrimming.None };
 
@@ -84,25 +87,30 @@ internal sealed record CaptionDrawing(DrawingGroup Drawing, double Width, double
         return new CaptionDrawing(drawing, width, height);
     }
 
-    private static int GetChunkLength(ReadOnlySpan<char> value)
+    private static int GetChunkLength(ReadOnlySpan<char> value, out bool replace)
     {
-        if (value.Length <= FormattingChunkLength)
+        replace = false;
+        if (value.Length <= MaxTextElementLength)
             return value.Length;
 
-        // Keep surrogate pairs, combining marks and emoji sequences together at ordinary chunk boundaries.
+        // Keep ordinary combined glyphs intact. Replace an oversized element in a separate run.
         var end = 0;
-        while (end < FormattingChunkLength)
+        while (end < value.Length && end < FormattingChunkLength)
         {
             var length = StringInfo.GetNextTextElementLength(value[end..]);
+            if (length > MaxTextElementLength)
+            {
+                if (end > 0)
+                    break;
+
+                replace = true;
+                return length;
+            }
             if (end + length > FormattingChunkLength)
                 break;
             end += length;
         }
-        if (end > 0)
-            return end;
-
-        // An individual grapheme can exceed the formatter limit. Keep the entire input in scalar-aligned pieces.
-        return char.IsHighSurrogate(value[FormattingChunkLength - 1]) ? FormattingChunkLength - 1 : FormattingChunkLength;
+        return end;
     }
 
     private static Brush WithOpacity(Brush color, double opacity)

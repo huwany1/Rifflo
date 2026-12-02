@@ -1,0 +1,91 @@
+using System.Diagnostics;
+using Rifflo.Settings;
+
+internal static class SettingsInstanceIdentityChecks
+{
+    internal static void Run()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var temporary = Directory.CreateTempSubdirectory("RiffloSettingsIdentity-");
+        try
+        {
+            var ordinary = Path.Join(temporary.FullName, "Default.json");
+            File.WriteAllText(ordinary, "{}");
+            var ordinaryAlias = Path.Join(temporary.FullName, "default.json");
+            if (File.Exists(ordinaryAlias))
+            {
+                Require(SettingsInstanceIdentity.Get(ordinaryAlias, ordinary).Name == SettingsInstanceIdentity.DefaultName,
+                    "An ordinary case-insensitive alias must activate the default profile.");
+            }
+
+            var sensitive = Directory.CreateDirectory(Path.Join(temporary.FullName, "Sensitive")).FullName;
+            if (!SetCaseSensitivity(sensitive, enabled: true))
+            {
+                Console.WriteLine("SKIP  Case-sensitive settings profiles require a case-sensitive Windows directory");
+                return;
+            }
+
+            var upper = Path.Join(sensitive, "Profile.json");
+            var lower = Path.Join(sensitive, "profile.json");
+            Require(SettingsInstanceIdentity.Get(lower, upper).Name != SettingsInstanceIdentity.DefaultName,
+                "Different filenames in a case-sensitive directory must not activate the same profile.");
+            Require(GetName(upper) != GetName(lower), "Case-sensitive alternate profiles need distinct instance names.");
+
+            var beforeSave = GetName(upper);
+            var upperStore = new SettingsStore(upper);
+            var lowerStore = new SettingsStore(lower);
+            Require(upperStore.Save(AppSettings.Defaults with { FontSize = 25 }) &&
+                lowerStore.Save(AppSettings.Defaults with { FontSize = 31 }) && upperStore.Load().FontSize == 25 && lowerStore.Load().FontSize == 31,
+                "Each case-sensitive profile must independently save and load its own settings.");
+            Require(GetName(upper) == beforeSave && GetName(@"\\?\" + upper) == beforeSave,
+                "Saving a profile or opening it through its extended path must preserve its instance name.");
+
+            var inherited = Path.Join(sensitive, "NewParent", "Saved.json");
+            var inheritedName = GetName(inherited);
+            Require(new SettingsStore(inherited).Save(AppSettings.Defaults) && GetName(inherited) == inheritedName &&
+                GetName(Path.Join(sensitive, "NewParent", "saved.json")) != inheritedName,
+                "A newly created parent must retain the original case-sensitive instance name.");
+
+            var mixedParent = Directory.CreateDirectory(Path.Join(sensitive, "UpperParent")).FullName;
+            var distinctParent = Directory.CreateDirectory(Path.Join(sensitive, "upperparent")).FullName;
+            Require(SetCaseSensitivity(mixedParent, enabled: false), "Could not prepare a case-insensitive child in the case-sensitive fixture.");
+            var mixed = Path.Join(mixedParent, "Child", "Saved.json");
+            var mixedName = GetName(mixed);
+            Require(new SettingsStore(mixed).Save(AppSettings.Defaults) &&
+                GetName(Path.Join(mixedParent, "child", "saved.json")) == mixedName &&
+                GetName(Path.Join(distinctParent, "Child", "Saved.json")) != mixedName,
+                "Case-insensitive descendants must share aliases while preserving the distinction in their case-sensitive ancestors.");
+            Console.WriteLine("PASS  Settings instance names honor filesystem case sensitivity before and after saving");
+
+            string GetName(string path) => SettingsInstanceIdentity.Get(path, ordinary).Name;
+        }
+        finally
+        {
+            temporary.Delete(recursive: true);
+        }
+    }
+
+    private static bool SetCaseSensitivity(string path, bool enabled)
+    {
+        var startInfo = new ProcessStartInfo(Path.Join(Environment.SystemDirectory, "fsutil.exe"))
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        foreach (var argument in new[] { "file", "SetCaseSensitiveInfo", path, enabled ? "enable" : "disable" })
+            startInfo.ArgumentList.Add(argument);
+        using var process = Process.Start(startInfo)!;
+        process.WaitForExit();
+        return process.ExitCode == 0;
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition)
+            throw new InvalidOperationException(message);
+    }
+}

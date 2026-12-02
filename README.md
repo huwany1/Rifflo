@@ -98,6 +98,8 @@ dotnet run --project .\tests\Rifflo.PlacementChecks -c Release
 dotnet run --project .\tests\Rifflo.OverlayChecks -c Release
 ```
 
+已安装 Node.js 时，也可用 `node --test .\tests\ObsBrowserSourceChecks.mjs` 检查 OBS 浏览器源的离线页面重试。
+
 <details>
 <summary>桌面验收与诊断</summary>
 

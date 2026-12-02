@@ -189,6 +189,12 @@ internal static class AudioSourceMatcher
             !IsRelated(processes[session.ProcessId], root, source)))
             return new(MatchState.Ambiguous, basis, MatchReason.UnverifiedProcessTree);
 
+        // An audio helper can share the selected app's image while a different app owns its branch.
+        if (related.Any(session => VerifiedAncestry(session.ProcessId, processes).Skip(1)
+            .TakeWhile(process => process.Id != root.Id)
+            .Any(process => HasConflictingAssociation(process, root, source, allowRootWindowAlias: true))))
+            return new(MatchState.Ambiguous, basis, MatchReason.ConflictingIdentity);
+
         // Process loopback can include audio before per-session attenuation. Do not mix a muted
         // session into the visualizer when another active session in the same tree is unmuted.
         if (related.Any(session => session.Muted == true))
@@ -393,14 +399,21 @@ internal static class AudioSourceMatcher
         (process.WindowAppIds.Any(id => Equal(id, source)) &&
             process.AppId.Contains('!') && !Equal(process.AppId, source));
 
+    private static bool HasConflictingAssociation(ProcessIdentity process, ProcessIdentity root, string source,
+        bool allowRootWindowAlias = false) =>
+        HasConflictingIdentity(process, source) ||
+        (process.Id != root.Id && !HasExactIdentity(process, source) &&
+            ((process.AppId.Length != 0 && !Equal(process.AppId, root.AppId)) ||
+                (process.WindowAppIds.Count != 0 && (!allowRootWindowAlias ||
+                    process.WindowAppIds is not [var windowAlias] || root.WindowAppIds is not [var rootAlias] ||
+                    !Equal(windowAlias, rootAlias)))));
+
     private static bool IsRelated(ProcessIdentity process, ProcessIdentity root, string source)
     {
-        if (HasConflictingIdentity(process, source))
+        if (HasConflictingAssociation(process, root, source))
             return false;
         if (process.Id == root.Id || HasExactIdentity(process, source))
             return true;
-        if (process.WindowAppIds.Count != 0 || (process.AppId.Length != 0 && !Equal(process.AppId, root.AppId)))
-            return false;
 
         return Equal(process.ImagePath, root.ImagePath) ||
             (root.PackageFamily.Length != 0 && Equal(process.PackageFamily, root.PackageFamily));

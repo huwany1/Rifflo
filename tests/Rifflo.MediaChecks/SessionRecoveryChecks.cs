@@ -55,6 +55,75 @@ internal static class SessionRecoveryChecks
             "Recover the same session's source and make it available for selection without a provider notification.");
     }
 
+    internal static async Task PollPlaybackWhileSubscriptionUnavailable()
+    {
+        var session = new Session("Original track");
+        int registrationAvailable = 0;
+        session.BeforeSubscribePlayback = () =>
+        {
+            if (Volatile.Read(ref registrationAvailable) == 0)
+                throw new InvalidOperationException("Playback notifications unavailable");
+        };
+
+        await using var fixture = new Fixture(session);
+        await fixture.Start();
+        await fixture.WaitFor(state => state.IsPlaying && state.AudioEligible);
+
+        session.Status = PlaybackStatus.Paused;
+        await fixture.WaitFor(state => state is { State: PlayState.Paused, IsTransition: false, AudioEligible: false });
+        Require(session.SubscriptionCount == 1, "The pause must be observed while the playback subscription is still unavailable.");
+
+        session.Status = PlaybackStatus.Playing;
+        await fixture.WaitFor(state => state.IsPlaying && state.AudioEligible);
+
+        session.Status = PlaybackStatus.Paused;
+        Volatile.Write(ref registrationAvailable, 1);
+        await fixture.WaitFor(state => state is { State: PlayState.Paused, IsTransition: false, AudioEligible: false });
+        Require(session.SubscriptionCount == 2, "The retry must restore playback notifications once registration succeeds.");
+
+        session.Status = PlaybackStatus.Playing;
+        session.NotifyPlayback();
+        await fixture.WaitFor(state => state.IsPlaying && state.AudioEligible);
+    }
+
+    internal static async Task PollMetadataWhileSubscriptionUnavailable()
+    {
+        var session = new Session("Original track");
+        var retried = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int registrationAvailable = 0;
+        int attempts = 0;
+        session.BeforeSubscribeMetadata = () =>
+        {
+            if (Volatile.Read(ref registrationAvailable) != 0)
+                return;
+
+            if (Interlocked.Increment(ref attempts) == 3)
+                retried.TrySetResult();
+            throw new InvalidOperationException("Media properties notifications unavailable");
+        };
+
+        await using var fixture = new Fixture(session);
+        await fixture.Start();
+        await fixture.WaitFor(state => state.IsPlaying && state.Title == "Original track");
+
+        var pending = new Operation<Properties>();
+        session.SetMetadata(pending);
+        await pending.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await retried.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        pending.Complete(new("Missed track"));
+        await fixture.WaitFor(state => state.IsPlaying && state.Title == "Missed track");
+        Require(pending.CancelCalls == 0 && session.SubscriptionCount == 1,
+            "A retry must not supersede its in-flight read while properties registration remains unavailable.");
+
+        session.SetMetadata(Operation<Properties>.Ready(new("Recovered track")));
+        Volatile.Write(ref registrationAvailable, 1);
+        await fixture.WaitFor(state => state.Title == "Recovered track");
+        Require(session.SubscriptionCount == 2, "The retry must restore properties notifications once registration succeeds.");
+
+        session.ChangeMetadata(Operation<Properties>.Ready(new("Notified track")));
+        await fixture.WaitFor(state => state.Title == "Notified track");
+    }
+
     internal static async Task RemovedSessionStopsRecovery()
     {
         var removed = new Session("Original track", "Removed.Player");
@@ -82,6 +151,86 @@ internal static class SessionRecoveryChecks
         fixture.SessionManager.GetSessionList = () => [replacement];
         fixture.SessionManager.NotifySessions();
         await fixture.WaitFor(state => state.Title == "Replacement track");
+    }
+
+    internal static async Task ProjectCurrentAcrossClosedSessions()
+    {
+        var original = new Session("Original track", "Original.Player");
+        var open = new Session("Open track", "Next.Player");
+        var closed = new Session("Closed track", "Next.Player") { Status = PlaybackStatus.Closed };
+        var projected = new Session("Projected track", "Next.Player");
+        await using var fixture = new Fixture(original, open, closed);
+        await fixture.Start();
+        await fixture.WaitFor(state => state is { Title: "Original track", State: PlayState.Playing });
+
+        fixture.SessionManager.ChangeCurrent(projected);
+        await fixture.WaitFor(state => state is { Title: "Open track", State: PlayState.Playing });
+
+        fixture.SessionManager.ChangeCurrent(original);
+        await fixture.WaitFor(state => state.Title == "Original track");
+        projected.Status = PlaybackStatus.Closed;
+        fixture.SessionManager.ChangeCurrent(projected);
+        original.ChangeMetadata(Operation<Properties>.Ready(new("After closed current")));
+        await fixture.WaitFor(state => state.Title == "After closed current");
+
+        projected.Status = PlaybackStatus.Playing;
+        closed.Status = PlaybackStatus.Playing;
+        closed.NotifyPlayback();
+        fixture.SessionManager.ChangeCurrent(projected);
+        original.ChangeMetadata(Operation<Properties>.Ready(new("After ambiguous current")));
+        await fixture.WaitFor(state => state.Title == "After ambiguous current");
+
+        closed.Status = PlaybackStatus.Closed;
+        closed.NotifyPlayback();
+        await fixture.WaitFor(state => state is { Title: "Open track", State: PlayState.Playing });
+    }
+
+    internal static async Task ReopenWithFreshMetadata()
+    {
+        var session = new Session("Previous track");
+        var canceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var oldRead = new Operation<Properties> { OnCancel = () => canceled.TrySetResult() };
+        await using var fixture = new Fixture(session);
+        await fixture.Start();
+        await fixture.WaitFor(state => state.IsPlaying && state.Title == "Previous track");
+
+        session.ChangeMetadata(oldRead);
+        await oldRead.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        session.Status = PlaybackStatus.Closed;
+        session.NotifyPlayback();
+        await fixture.WaitFor(state => state.State == PlayState.None);
+        await canceled.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+        var closedRead = new Operation<Properties>();
+        var processedWhileClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.SessionManager.GetCurrent = () =>
+        {
+            processedWhileClosed.TrySetResult();
+            return session;
+        };
+        session.ChangeMetadata(closedRead);
+        fixture.SessionManager.ChangeCurrent(session);
+        await processedWhileClosed.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Require(!closedRead.Started.Task.IsCompleted, "A closed registration must not query its media properties.");
+
+        int publishedPreviousTrack = 0;
+        fixture.Monitor.Changed += state =>
+        {
+            if (state.IsPlaying && state.Title == "Previous track")
+                Interlocked.Exchange(ref publishedPreviousTrack, 1);
+        };
+        var currentRead = new Operation<Properties>();
+        session.SetMetadata(currentRead);
+        session.Status = PlaybackStatus.Playing;
+        session.NotifyPlayback();
+        await currentRead.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        currentRead.Complete(new("Current track"));
+        await fixture.WaitFor(state => state.IsPlaying && state.Title == "Current track");
+
+        oldRead.Complete(new("Obsolete track"));
+        await Task.Delay(100);
+        Require(Volatile.Read(ref publishedPreviousTrack) == 0 && !fixture.ObservedObsoleteTrack && fixture.State.Title == "Current track",
+            "The reopened registration must use only its current metadata, including after the retiring read returns.");
     }
 
     internal static async Task ReclassifyUnidentifiedEdgeCompetitor()

@@ -456,10 +456,11 @@ try {
         $tokens = @{ shell = $shellToken; rifflo = Get-Integrity $script:rifflo.Id; kugou = $kugouToken }
         Wait-Observation 'diagnostics from the isolated Rifflo process' { Get-LiveDiagnostics } { $true } | Out-Null
         $os = Get-CimInstance Win32_OperatingSystem
+        $releaseHashes = Get-RiffloReleaseHashes $script:exe
         Save-Evidence 'environment.json' @{
             os = $os.Caption; build = $os.BuildNumber; osArchitecture = $os.OSArchitecture
-            releasePath = $script:exe; releaseSha256 = (Get-FileHash -LiteralPath $script:exe).Hash
-            releaseDllSha256 = (Get-FileHash -LiteralPath (Join-Path (Split-Path $script:exe) 'Rifflo.dll')).Hash
+            releasePath = $script:exe; releaseSha256 = $releaseHashes.executable
+            releaseDllSha256 = $releaseHashes.dll
             releaseVersion = (Get-Item -LiteralPath $script:exe).VersionInfo.ProductVersion; releaseExecutionLevel = $executionLevel
             kugouPath = $kg.Path; kugouVersion = (Get-Item -LiteralPath $kg.Path).VersionInfo.ProductVersion
             edgeVersion = (Get-Item -LiteralPath $edgePath).VersionInfo.ProductVersion
@@ -497,8 +498,9 @@ try {
         } else {
             if (!$script:rifflo) { throw 'The Rifflo process from Start is no longer alive.' }
             $envRecorded = Read-JsonSnapshot (Join-Path $EvidenceDirectory 'environment.json')
-            if ((Get-FileHash -LiteralPath (Join-Path (Split-Path $trial.releasePath) 'Rifflo.dll')).Hash -ne $envRecorded.releaseDllSha256) {
-                throw 'The release DLL changed during the run.'
+            $releaseHashes = Get-RiffloReleaseHashes $trial.releasePath
+            if (!$envRecorded -or $releaseHashes.executable -ne $envRecorded.releaseSha256 -or $releaseHashes.dll -ne $envRecorded.releaseDllSha256) {
+                throw 'The release binaries or recorded release hashes changed during the run.'
             }
         }
     }

@@ -1,16 +1,22 @@
 function Read-JsonSnapshot([string]$Path) {
     if (![IO.File]::Exists($Path)) { return $null }
-    try { [IO.File]::ReadAllText($Path) | ConvertFrom-Json }
+    try {
+        $stream = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+        try {
+            $reader = [IO.StreamReader]::new($stream)
+            $reader.ReadToEnd() | ConvertFrom-Json
+        } finally { $stream.Dispose() }
+    }
     catch [IO.IOException] { return $null }
     catch [System.ArgumentException] { return $null }
 }
 
-function Wait-Observation([string]$Description, [scriptblock]$Observe, [scriptblock]$Condition, [int]$Seconds = 12) {
+function Wait-Observation([string]$Description, [scriptblock]$Observe, [scriptblock]$Condition, [int]$Seconds = 12, [int]$PollMilliseconds = 100) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
         $last = & $Observe
         if ($null -ne $last -and (& $Condition $last)) { return $last }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds $PollMilliseconds
     } while ($timer.Elapsed.TotalSeconds -lt $Seconds)
     throw "$Description did not reach the expected state. Last observation: $($last | ConvertTo-Json -Depth 8 -Compress)"
 }
@@ -54,6 +60,14 @@ function Get-RiffloExecutionLevel([string]$Executable) {
     $level = $manifest.SelectSingleNode("//*[local-name()='requestedExecutionLevel']")
     if ($null -eq $level) { throw "The release executable does not declare an execution level: $Executable." }
     $level.GetAttribute('level')
+}
+
+function Get-RiffloReleaseHashes([string]$Executable) {
+    $dll = Join-Path (Split-Path -Parent $Executable) 'Rifflo.dll'
+    [pscustomobject]@{
+        executable = (Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash
+        dll = if (Test-Path -LiteralPath $dll -PathType Leaf) { (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash }
+    }
 }
 
 function Test-VerificationShellElevated {
@@ -137,7 +151,8 @@ function Start-PlaybackFixture([string]$Slot) {
 }
 
 function Set-Playback([object]$Player, [string]$Title, [string]$File, [string]$State = 'playing', [switch]$NoWait,
-    [string]$Artist, [string]$AlbumTitle, [uint32]$TrackNumber, [switch]$AudioDisconnected) {
+    [string]$Artist, [string]$AlbumTitle, [uint32]$TrackNumber, [switch]$AudioDisconnected, [int]$PollMilliseconds = 100,
+    [switch]$PassThru) {
     $token = [guid]::NewGuid().ToString()
     $request = @{ title = $Title; file = (Join-Path $script:tempDir $File); state = $State; token = $token }
     if ($PSBoundParameters.ContainsKey('Artist')) { $request.artist = $Artist }
@@ -148,8 +163,10 @@ function Set-Playback([object]$Player, [string]$Title, [string]$File, [string]$S
     ConvertTo-Json -InputObject $request -Compress | Set-Content -LiteralPath $scratch -Encoding UTF8
     [IO.File]::Move($scratch, $Player.command, $true)
     if (!$NoWait) {
-        $ack = Wait-Observation "$Title fixture transport" { Read-JsonSnapshot $Player.status } { param($s) $s.token -eq $token }
+        $ack = Wait-Observation "$Title fixture transport" { Read-JsonSnapshot $Player.status } { param($s) $s.token -eq $token } `
+            -PollMilliseconds $PollMilliseconds
         if ($ack.error) { throw "Playback fixture rejected ${Title}: $($ack.error)" }
+        if ($PassThru) { return $ack }
     }
 }
 

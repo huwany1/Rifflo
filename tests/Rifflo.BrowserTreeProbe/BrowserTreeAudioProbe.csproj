@@ -4,10 +4,8 @@
     <TargetFramework>net10.0-windows10.0.22621.0</TargetFramework>
     <SupportedOSPlatformVersion>10.0.22000.0</SupportedOSPlatformVersion>
     <ImplicitUsings>enable</ImplicitUsings>
-    <RiffloPublishDirectory Condition="'$(RiffloPublishDirectory)' == ''">../../artifacts/publish/win-x64</RiffloPublishDirectory>
   </PropertyGroup>
   <ItemGroup>
-    <Reference Include="NAudio.Core" HintPath="$(RiffloPublishDirectory)\NAudio.Core.dll" />
-    <Reference Include="NAudio.Wasapi" HintPath="$(RiffloPublishDirectory)\NAudio.Wasapi.dll" />
+    <PackageReference Include="NAudio.Wasapi" Version="[3.3.0]" />
   </ItemGroup>
 </Project>

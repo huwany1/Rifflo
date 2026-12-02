@@ -150,8 +150,8 @@ internal static class AudioMonitorChecks
         monitor.ReadBands(levels, 1);
         var endpointMute = new AudioMuteState(() => fixture.LastSource.Changed());
         var sessionMute = new AudioMuteState(() => fixture.LastSource.Changed());
-        endpointMute.Initialize(false);
-        sessionMute.Initialize(false);
+        endpointMute.CompleteRead(endpointMute.BeginRead(), false);
+        sessionMute.CompleteRead(sessionMute.BeginRead(), false);
 
         for (int index = 0; index < 24; index++)
         {
@@ -198,16 +198,32 @@ internal static class AudioMonitorChecks
 
         int changes = 0;
         var seedRace = new AudioMuteState(() => changes++);
+        var revision = seedRace.BeginRead();
         seedRace.Notify(0, false);
-        seedRace.Initialize(false);
+        Check(seedRace.CompleteRead(revision, false), "An outdated read reports the mute state observed by the callback.");
+        revision = seedRace.BeginRead();
         seedRace.Notify(0.5f, true);
-        Check(changes == 1, "A slower initial read does not overwrite an observed mute notification.");
+        Check(seedRace.CompleteRead(revision, false) && changes == 1,
+            "A repeated mute notification still supersedes an in-flight read without requesting another inspection.");
         seedRace.Notify(0.5f, false);
         Check(changes == 2, "The first change back to audible remains observable after initial seeding.");
 
+        int recoveredChanges = 0;
+        var recoveredMute = new AudioMuteState(() => recoveredChanges++);
+        recoveredMute.CompleteRead(recoveredMute.BeginRead(), false);
+        Check(recoveredMute.CompleteRead(recoveredMute.BeginRead(), true) && recoveredChanges == 0,
+            "Polling reports a missed mute without producing a redundant notification.");
+        recoveredMute.Notify(0.5f, false);
+        Check(recoveredChanges == 1, "A mute change found by polling must enable the next unmute notification.");
+        recoveredMute.Notify(0.5f, true);
+        Check(!recoveredMute.CompleteRead(recoveredMute.BeginRead(), false) && recoveredChanges == 2,
+            "Polling also recovers a missed unmute.");
+        recoveredMute.Notify(0.5f, true);
+        Check(recoveredChanges == 3, "An unmute found by polling must enable the next mute notification.");
+
         int concurrentChanges = 0;
         var concurrentMute = new AudioMuteState(() => Interlocked.Increment(ref concurrentChanges));
-        concurrentMute.Initialize(false);
+        concurrentMute.CompleteRead(concurrentMute.BeginRead(), false);
         Parallel.For(0, 64, _ => concurrentMute.Notify(0.5f, true));
         Check(concurrentChanges == 1, "Concurrent callbacks with the same effective mute only invalidate approval once.");
     }

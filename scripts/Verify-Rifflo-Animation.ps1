@@ -917,7 +917,7 @@ try {
     if ($null -eq $shell -or (Get-Process -Id $shell.ProcessId).SessionId -ne $session -or $session -eq 0) {
         throw 'The benchmark requires the interactive desktop and Explorer tray.'
     }
-    $releaseDll = Join-Path (Split-Path $script:exe) 'Rifflo.dll'
+    $releaseHashes = Get-RiffloReleaseHashes $script:exe
     $renderEndpoints = (Invoke-PlaybackFixtureExecutable --render-endpoints | ConvertFrom-Json)
     $defaultAudioOutput = $renderEndpoints.devices | Where-Object id -EQ $renderEndpoints.defaultDeviceId | Select-Object -ExpandProperty name -First 1
     $userConfig = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Rifflo\settings.json'
@@ -931,8 +931,8 @@ try {
         sessionId = $session
         powershellVersion = $PSVersionTable.PSVersion.ToString()
         releaseExe = $script:exe
-        releaseExeSha256 = (Get-FileHash -LiteralPath $script:exe).Hash
-        releaseDllSha256 = (Get-FileHash -LiteralPath $releaseDll).Hash
+        releaseExeSha256 = $releaseHashes.executable
+        releaseDllSha256 = $releaseHashes.dll
         releaseVersion = (Get-Item -LiteralPath $script:exe).VersionInfo.ProductVersion
         fixtureWaveSha256 = (Get-FileHash -LiteralPath (Join-Path $script:tempDir 'dynamic.wav')).Hash
         defaultAudioOutput = $defaultAudioOutput

@@ -6,7 +6,7 @@ namespace Rifflo;
 internal sealed class DiagnosticWriter(string path)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    private readonly string _temporary = path + "." + Environment.ProcessId + ".tmp";
+    private readonly string _temporary = Path.Join(Path.GetDirectoryName(path), Guid.NewGuid().ToString("N") + ".tmp");
 
     public void Write<T>(T state)
     {

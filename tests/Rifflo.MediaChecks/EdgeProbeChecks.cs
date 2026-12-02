@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Threading.Channels;
 using Rifflo.Media;
+using Windows.Foundation;
+using Properties = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties;
 using Session = Windows.Media.Control.GlobalSystemMediaTransportControlsSession;
 
 internal static class EdgeProbeChecks
@@ -173,6 +175,68 @@ internal static class EdgeProbeChecks
         valid.Complete(303);
         await fixture.WaitFor(state => state.BrowserOwner is { ProcessId: 303, IsCurrent: true });
         Require(owners.All(id => id is 101 or 303), "Ambiguous and mismatched results must never authorize their process ID.");
+    }
+
+    public static async Task KeepOwnerWhilePollingUnchangedMetadata()
+    {
+        const string nextTitle = "Next Edge track";
+        var stable = new Operation<Properties>();
+        var changed = new Operation<Properties>();
+        var reconnected = new Operation<Properties>();
+        var notified = new Operation<Properties>();
+        var renewedDuringRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string nativeTitle = EdgeTitle;
+        WindowsNowPlayingEdge.ReadProvider = (_, _) =>
+        {
+            if (stable.Started.Task.IsCompleted)
+                renewedDuringRead.TrySetResult();
+            return (new(Volatile.Read(ref nativeTitle), "", 101, 101, 1, @"C:\Edge\msedge.exe"), "NowPlayingOwnerVerified");
+        };
+
+        try
+        {
+            var edge = new Session(EdgeTitle, EdgeSource);
+            int registrationAvailable = 0;
+            edge.BeforeSubscribeMetadata = () =>
+            {
+                if (Volatile.Read(ref registrationAvailable) == 0)
+                    throw new InvalidOperationException("Properties notifications unavailable");
+            };
+            await using var fixture = new Fixture(edge);
+            await fixture.Start();
+            await fixture.WaitFor(state => state.BrowserOwner is { IsCurrent: true });
+            var owner = fixture.State.BrowserOwner!;
+
+            edge.SetMetadata(stable);
+            await stable.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Require(owner.IsCurrent, "Starting a periodic read must keep the current owner.");
+            await renewedDuringRead.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            edge.SetMetadata(changed);
+            stable.Complete(new(EdgeTitle));
+            await changed.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Require(owner.IsCurrent && ReferenceEquals(owner, fixture.State.BrowserOwner),
+                "Unchanged properties and fresh native evidence must keep the same owner.");
+
+            changed.Complete(new(nextTitle));
+            await fixture.WaitFor(state => state is { Title: nextTitle, BrowserOwner: null });
+            Require(!owner.IsCurrent, "A newly read title must immediately revoke the old owner.");
+            Volatile.Write(ref nativeTitle, nextTitle);
+            await fixture.WaitFor(state => state.BrowserOwner is { IsCurrent: true });
+
+            edge.SetMetadata(reconnected);
+            Volatile.Write(ref registrationAvailable, 1);
+            await reconnected.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+            reconnected.Complete(new(nextTitle));
+            await fixture.WaitFor(state => state.BrowserOwner is { IsCurrent: true });
+            owner = fixture.State.BrowserOwner!;
+
+            edge.ChangeMetadata(notified);
+            await notified.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Require(!owner.IsCurrent, "A provider notification must revoke ownership before its properties read finishes.");
+            notified.Complete(new(nextTitle));
+            await fixture.WaitFor(state => state.BrowserOwner is { IsCurrent: true });
+        }
+        finally { WindowsNowPlayingEdge.ReadProvider = null; }
     }
 
     private static ConcurrentQueue<uint> ObserveOwners(Fixture fixture)

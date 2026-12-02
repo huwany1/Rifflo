@@ -14,6 +14,7 @@
     <Compile Include="../../src/Rifflo/Audio/AudioOwnershipEvidence.cs" Link="AudioOwnershipEvidence.cs" />
     <Compile Include="../../src/Rifflo/Audio/AudioSourceMatcher.cs" Link="AudioSourceMatcher.cs" />
     <Compile Include="../../src/Rifflo/Audio/SpectrumAnalyzer.cs" Link="SpectrumAnalyzer.cs" />
+    <Compile Include="../../src/Rifflo/DiagnosticWriter.cs" Link="DiagnosticWriter.cs" />
     <Compile Include="../../src/Rifflo/Media/AudioCompetition.cs" Link="AudioCompetition.cs" />
     <Compile Include="../../src/Rifflo/Media/BrowserMediaOwner.cs" Link="BrowserMediaOwner.cs" />
     <Compile Include="../../src/Rifflo/Media/TrackState.cs" Link="TrackState.cs" />

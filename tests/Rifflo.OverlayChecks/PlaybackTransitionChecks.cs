@@ -222,13 +222,18 @@ internal static class PlaybackTransitionChecks
         Require(!spectrum.Update(silence, enabled: true, At(3450)) && spectrum.Bands.SequenceEqual(silence),
             "the resumed spectrum reaches the baseline and stops requesting fade frames");
 
-        spectrum.Update(signal, enabled: true, At(3500));
-        spectrum.SetPlayback(BroadcastPlayback.Paused, At(3550));
+        Require(spectrum.Update(signal, enabled: true, At(3500)) && spectrum.Bands.SequenceEqual(silence),
+            "the first nonzero sample after a silent resume begins an attack from the baseline");
+        Require(spectrum.Update(signal, enabled: true, At(3625)) && Math.Abs(spectrum.Bands[0] - 0.4f) < 0.001f,
+            "delayed audio fades in smoothly halfway through its own attack");
+        Require(!spectrum.Update(signal, enabled: true, At(3750)) && spectrum.Bands.SequenceEqual(signal),
+            "delayed audio reaches its current level at the end of the attack");
+        spectrum.SetPlayback(BroadcastPlayback.Paused, At(3800));
         var moreBars = new float[4];
-        Require(spectrum.Update(moreBars, enabled: true, At(3750)) &&
+        Require(spectrum.Update(moreBars, enabled: true, At(4000)) &&
             spectrum.Bands.SequenceEqual([0.4f, 0.4f, 0.2f, 0.2f]),
             "changing the number of broadcast bars keeps the rest of a running pause fade");
-        Require(!spectrum.Update(moreBars, enabled: true, At(3950)) && spectrum.Bands.SequenceEqual(moreBars),
+        Require(!spectrum.Update(moreBars, enabled: true, At(4200)) && spectrum.Bands.SequenceEqual(moreBars),
             "resizing does not extend the fade past its original deadline");
     }
 

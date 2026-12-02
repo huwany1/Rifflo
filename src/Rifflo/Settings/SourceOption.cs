@@ -4,6 +4,8 @@ namespace Rifflo.Settings;
 
 internal sealed record SourceOption(string Id, string Name)
 {
+    private const string AutomaticLabel = "自动选择";
+
     internal static SourceOption[] Create(IReadOnlyList<string> sources, string preferred)
     {
         var comparer = StringComparer.OrdinalIgnoreCase;
@@ -16,11 +18,19 @@ internal sealed record SourceOption(string Id, string Name)
             .Select(group => group.Key)
             .ToHashSet(comparer);
 
-        return [new("", "自动选择"), .. options.Select(option =>
+        var displayedNames = new HashSet<string>(comparer) { AutomaticLabel };
+        return [new("", AutomaticLabel), .. options.Select(option =>
         {
-            var name = repeatedNames.Contains(option.Name) ? option.Id : option.Name;
-            if (preferredInactive && comparer.Equals(option.Id, preferred))
-                name += "（未运行）";
+            var name = repeatedNames.Contains(option.Name) || comparer.Equals(option.Name, AutomaticLabel)
+                ? option.Id : option.Name;
+            var status = preferredInactive && comparer.Equals(option.Id, preferred) ? "（未运行）" : "";
+            name += status;
+            if (!displayedNames.Add(name))
+            {
+                name = $"{option.Id}（播放器）{status}";
+                for (var number = 2; !displayedNames.Add(name); number++)
+                    name = $"{option.Id}（播放器 {number}）{status}";
+            }
             return option with { Name = name };
         })];
     }

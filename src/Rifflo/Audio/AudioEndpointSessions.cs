@@ -206,8 +206,9 @@ internal sealed class AudioEndpointSessions : IDisposable
             }
 
             var expired = new List<string>();
+            var muteRevision = endpointMute.BeginRead();
             var deviceMuted = endpointVolume is not null && (endpointVolume.Mute || endpointVolume.MasterVolumeLevelScalar == 0);
-            endpointMute.Initialize(deviceMuted);
+            deviceMuted = endpointMute.CompleteRead(muteRevision, deviceMuted);
             foreach (var (id, (session, events)) in sessions)
             {
                 // A failed callback registration can be retried on the next inspection.
@@ -242,10 +243,10 @@ internal sealed class AudioEndpointSessions : IDisposable
         {
             try
             {
+                var muteRevision = muteState.BeginRead();
                 var volume = session.SimpleAudioVolume;
                 bool muted = volume.Mute || volume.Volume == 0;
-                muteState.Initialize(muted);
-                return muted;
+                return muteState.CompleteRead(muteRevision, muted);
             }
             catch (Exception error)
             {

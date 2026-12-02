@@ -322,9 +322,11 @@ try {
     $port = Wait-Observation 'loopback media fixture HTTP' {
         if (Test-Path -LiteralPath $portFile) { Get-Content -LiteralPath $portFile -TotalCount 1 }
     } { param($v) $v -match '^\d+$' } 10
+    $releaseHashes = if (Test-Path -LiteralPath $exe -PathType Leaf) { Get-RiffloReleaseHashes $exe }
     Write-Record (Join-Path $run 'environment.json') @{
         edge = (Get-Item -LiteralPath $edge).VersionInfo.ProductVersion
-        dll = if (Test-Path -LiteralPath $exe) { (Get-FileHash -LiteralPath (Join-Path (Split-Path -Parent $exe) 'Rifflo.dll')).Hash }
+        exe = if ($releaseHashes) { $releaseHashes.executable }
+        dll = if ($releaseHashes) { $releaseHashes.dll }
         identityOnly = [bool]$IdentityOnly
         setTestWindowAppId = [bool]$SetTestWindowAppId
         volume = $Volume
