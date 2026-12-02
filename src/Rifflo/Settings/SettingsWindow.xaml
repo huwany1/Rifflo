@@ -53,29 +53,35 @@
             <Setter Property="Margin" Value="0,0,0,6" />
         </Style>
     </Window.Resources>
-    <DockPanel LastChildFill="True">
-        <Border DockPanel.Dock="Top" Background="#E7EFFB" Padding="22,15">
+    <DockPanel x:Name="SettingsLayout" LastChildFill="True" SizeChanged="SettingsLayoutSizeChanged">
+        <Border x:Name="SettingsHeader" DockPanel.Dock="Top" Background="#E7EFFB" Padding="22,15">
             <Grid>
                 <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition /></Grid.ColumnDefinitions>
                 <TextBlock Text="Rifflo" FontFamily="Segoe UI" FontSize="25" FontWeight="SemiBold" VerticalAlignment="Center" />
                 <TextBlock x:Name="PlaybackStatus" AutomationProperties.AutomationId="PlaybackStatus"
-                           Grid.Column="1" Margin="16,0,0,0" TextWrapping="Wrap"
-                           Foreground="#35517A" VerticalAlignment="Center" />
+                           Grid.Column="1" Margin="16,0,0,0" MaxHeight="80" TextWrapping="Wrap"
+                           TextTrimming="CharacterEllipsis" Foreground="#35517A" VerticalAlignment="Center">
+                    <TextBlock.ToolTip>
+                        <TextBlock Text="{Binding PlacementTarget.Text, RelativeSource={RelativeSource AncestorType=ToolTip}}"
+                                   MaxWidth="320" TextWrapping="Wrap" />
+                    </TextBlock.ToolTip>
+                </TextBlock>
             </Grid>
         </Border>
-        <Border DockPanel.Dock="Bottom" Padding="20,8" BorderBrush="#DCE5F1" BorderThickness="0,1,0,0">
+        <Border x:Name="SettingsFooter" DockPanel.Dock="Bottom" Padding="20,8" BorderBrush="#DCE5F1" BorderThickness="0,1,0,0">
             <DockPanel>
                 <Button x:Name="ResetDefaults" AutomationProperties.AutomationId="ResetDefaults" Content="恢复默认设置" DockPanel.Dock="Right" Click="ResetDefaults_Click" Margin="0" />
                 <TextBlock x:Name="SaveStatus" Foreground="#526984" VerticalAlignment="Center" />
             </DockPanel>
         </Border>
-        <ScrollViewer AutomationProperties.AutomationId="SettingsOptions"
-                      VerticalScrollBarVisibility="Auto" Padding="20,14,20,4">
-            <StackPanel>
+        <ScrollViewer x:Name="SettingsOptions" AutomationProperties.AutomationId="SettingsOptions"
+                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Padding="20,14,20,4">
+            <StackPanel x:Name="SettingsContents" MinWidth="310"
+                        Width="{Binding ViewportWidth, RelativeSource={RelativeSource AncestorType=ScrollViewer}}">
                 <Border Style="{StaticResource Section}">
                     <StackPanel>
                         <CheckBox x:Name="ObsBrowserSourceOption" AutomationProperties.AutomationId="ObsBrowserSourceEnabled"
-                                  Content="启用 OBS 浏览器源" Checked="ObsBrowserSourceChanged" Unchecked="ObsBrowserSourceChanged" />
+                                  Content="启用 OBS 浏览器源" Checked="OptionsChanged" Unchecked="OptionsChanged" />
                         <TextBlock Text="在 OBS 添加「浏览器」来源并粘贴地址。宽度设为 640，高度设为 128，帧率与 Rifflo 的 30 或 60 FPS 一致。"
                                    Foreground="#486080" TextWrapping="Wrap" />
                         <DockPanel Margin="0,8,0,0">
@@ -94,7 +100,7 @@
                 <Border Style="{StaticResource Section}">
                     <StackPanel>
                         <CheckBox x:Name="BroadcastCaptureOption" AutomationProperties.AutomationId="BroadcastCaptureEnabled"
-                                  Content="启用直播输出" Checked="BroadcastCaptureChanged" Unchecked="BroadcastCaptureChanged" />
+                                  Content="启用直播输出" Checked="OptionsChanged" Unchecked="OptionsChanged" />
                         <TextBlock Text="开启后，在抖音直播伴侣的“窗口捕获”中选择“Rifflo 直播输出”。若捕获画面无法保留透明，可选纯色底并在素材中添加色度键。"
                                    Foreground="#486080" TextWrapping="Wrap" />
                         <DockPanel Margin="0,8,0,0">
@@ -115,7 +121,7 @@
                         <TextBlock Text="布局与文字" Style="{StaticResource Heading}" />
                         <CheckBox x:Name="ShowArtist" AutomationProperties.AutomationId="ShowArtist" Content="显示歌手" Checked="OptionsChanged" Unchecked="OptionsChanged" />
                         <CheckBox x:Name="Animation60Fps" AutomationProperties.AutomationId="Animation60Fps"
-                                  Content="启用 60 帧动画" Checked="AnimationFrameRateChanged" Unchecked="AnimationFrameRateChanged" />
+                                  Content="启用 60 帧动画" Checked="OptionsChanged" Unchecked="OptionsChanged" />
                         <Grid>
                             <Grid.RowDefinitions><RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition /></Grid.RowDefinitions>
                             <Grid.ColumnDefinitions><ColumnDefinition Width="106" /><ColumnDefinition /><ColumnDefinition Width="57" /></Grid.ColumnDefinitions>
@@ -184,7 +190,8 @@
                         <DockPanel LastChildFill="True">
                             <TextBlock Text="优先播放器" Style="{StaticResource Label}" DockPanel.Dock="Left" />
                             <ComboBox x:Name="PreferredSource" AutomationProperties.Name="优先播放器" AutomationProperties.AutomationId="PreferredSource"
-                                      DisplayMemberPath="Name" SelectedValuePath="Id" SelectionChanged="OptionsChanged" />
+                                      DisplayMemberPath="Name" SelectedValuePath="Id" SelectionChanged="OptionsChanged"
+                                      DropDownClosed="PreferredSourceDropDownClosed" />
                         </DockPanel>
                     </StackPanel>
                 </Border>

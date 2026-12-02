@@ -1,0 +1,229 @@
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Threading;
+using Rifflo.Overlay;
+using Rifflo.Settings;
+
+internal static class SettingsWindowChecks
+{
+    internal static void Run()
+    {
+        var window = new SettingsWindow();
+        try
+        {
+            CheckOptions(window);
+            CheckWorkArea(window);
+            CheckShortWorkArea(window);
+            CheckPlayerMenu(window);
+        }
+        finally
+        {
+            window.CloseForExit();
+        }
+        CheckMinimumSizeExpansion();
+    }
+
+    private static void CheckOptions(SettingsWindow window)
+    {
+        var settings = AppSettings.Defaults with { Opacity = 0.20001, PreferredSource = "CONTOSO!APP" };
+        window.SetSettings(settings);
+        window.OptionsUpdated += Apply;
+        window.SetSources(["Contoso!App"]);
+
+        window.ShowArtist.IsChecked = false;
+        Require(settings == (AppSettings.Defaults with { ShowArtist = false, Opacity = 0.20001, PreferredSource = "CONTOSO!APP" }),
+            "A display toggle must preserve exact unrelated settings loaded from disk.");
+
+        window.PreferredSource.SelectedIndex = 0;
+        window.OpacitySlider.Value = 70;
+        window.LayoutOption.SelectedValue = OverlayLayout.CaptionLeft;
+        window.Animation60Fps.IsChecked = true;
+        window.BroadcastCaptureOption.IsChecked = true;
+        window.ObsBrowserSourceOption.IsChecked = true;
+        Require(settings == (AppSettings.Defaults with
+        {
+            ShowArtist = false,
+            Opacity = 0.7,
+            Layout = OverlayLayout.CaptionLeft,
+            AnimationFrameRate = 60,
+            BroadcastCaptureEnabled = true,
+            ObsBrowserSourceEnabled = true
+        }), "The automatic player choice, slider, layout and feature toggles must update their individual fields.");
+        window.OptionsUpdated -= Apply;
+        Console.WriteLine("PASS  Settings edits preserve exact unrelated preferences");
+
+        void Apply(AppSettings changed)
+        {
+            settings = changed;
+            window.SetSettings(settings);
+        }
+    }
+
+    private static void CheckWorkArea(SettingsWindow window)
+    {
+        MeasureSettings(window, 375, 300);
+        Require(window.SettingsOptions.ComputedHorizontalScrollBarVisibility == Visibility.Collapsed,
+            "The standard minimum-width settings layout should fit without horizontal scrolling.");
+
+        MeasureSettings(window, 240, 300);
+        Require(window.SettingsOptions.ComputedHorizontalScrollBarVisibility == Visibility.Visible &&
+            window.SettingsOptions.ScrollableWidth > 0 && window.TextWidthSlider.ActualWidth >= 80,
+            "A narrow work area must allow scrolling to a usable text-width slider.");
+        window.SettingsOptions.ScrollToRightEnd();
+        PumpLayout();
+        Require(window.SettingsOptions.HorizontalOffset > 0, "The right side of the narrow settings area must be reachable.");
+        Console.WriteLine("PASS  A narrow settings window keeps slider controls reachable");
+
+        var status = "正在播放 · " + new string('W', 128) + "\n暂时无法确定哪个音频属于当前播放器，正在播放预制动画。恢复后会自动切回。";
+        window.SetStatus(status);
+        MeasureSettings(window, 210, 300);
+        Require(window.PlaybackStatus.Text == status && window.SettingsOptions.ViewportHeight >= 100 &&
+            window.SettingsOptions.ScrollableHeight > 0, "A long player status must leave room to operate the settings.");
+        Console.WriteLine("PASS  A long player status keeps the settings area scrollable");
+    }
+
+    private static void CheckShortWorkArea(SettingsWindow window)
+    {
+        // 1920×1080 at 500%, after a 48 DIP taskbar and 56×167 px of window chrome.
+        var originalDpi = VisualTreeHelper.GetDpi(window.SettingsLayout);
+        VisualTreeHelper.SetRootDpi(window.SettingsLayout, new DpiScale(5, 5));
+        MeasureSettings(window, 372.8, 134.6);
+
+        var scroll = window.SettingsOptions;
+        Require(window.SettingsHeader.Parent == window.SettingsContents && window.SettingsFooter.Parent == window.SettingsContents &&
+            scroll.ViewportHeight >= 90 && scroll.ScrollableHeight > 0,
+            "A high-DPI short work area needs room to scroll past the status and reach every setting.");
+
+        scroll.ScrollToBottom();
+        PumpLayout();
+        var reset = window.ResetDefaults;
+        var resetBounds = reset.TransformToAncestor(scroll).TransformBounds(new Rect(reset.RenderSize));
+        Require(resetBounds.Top >= 0 && resetBounds.Bottom <= scroll.ActualHeight + 1,
+            "Scrolling to the end of the short window must bring the full reset button into view.");
+
+        VisualTreeHelper.SetRootDpi(window.SettingsLayout, originalDpi);
+        MeasureSettings(window, 375, 300);
+        Require(window.SettingsHeader.Parent == window.SettingsLayout && window.SettingsFooter.Parent == window.SettingsLayout,
+            "The header and footer should return to their pinned positions when the window has room.");
+        Console.WriteLine("PASS  A 500% scaled short work area can reach every setting and the reset button");
+    }
+
+    private static void CheckPlayerMenu(SettingsWindow window)
+    {
+        const int popupWindowStyle = unchecked((int)0x80000000);
+        var content = (FrameworkElement)window.Content;
+        window.Content = null;
+        using var host = new HwndSource(new HwndSourceParameters("Settings combination fixture")
+        {
+            Width = 375,
+            Height = 300,
+            PositionX = -30000,
+            PositionY = -30000,
+            WindowStyle = popupWindowStyle
+        });
+        host.RootVisual = content;
+
+        const string first = "Contoso!App";
+        const string highlighted = "Second_vendor!App";
+        const string replacement = "Second_other!App";
+        window.SetSettings(AppSettings.Defaults with { PreferredSource = first });
+        window.SetSources([first, highlighted]);
+        window.OptionsUpdated += window.SetSettings;
+        var players = window.PreferredSource;
+        PumpLayout();
+        players.IsDropDownOpen = true;
+        PumpLayout();
+        PushKey(Key.Down);
+        Require(players.ItemContainerGenerator.ContainerFromIndex(2) is ComboBoxItem { IsHighlighted: true },
+            "The second real player should be highlighted by keyboard navigation.");
+
+        window.SetSources([first, replacement]);
+        PumpLayout();
+        Require(players.Items[2] is SourceOption { Id: highlighted } &&
+            players.ItemContainerGenerator.ContainerFromIndex(2) is ComboBoxItem { IsHighlighted: true },
+            "Updating the player list while open must preserve the highlighted choice.");
+
+        PushKey(Key.Enter);
+        PumpLayout();
+        Require(!players.IsDropDownOpen && players.SelectedItem is SourceOption selected && selected.Id == highlighted &&
+            selected.Name.EndsWith("（未运行）", StringComparison.Ordinal) &&
+            players.Items.Cast<SourceOption>().Any(option => option.Id == replacement),
+            "Closing the picker must apply the latest player list and mark the chosen inactive source.");
+        Console.WriteLine("PASS  Player session changes preserve keyboard selection and appear after closing the list");
+
+        void PushKey(Key key) => players.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, host, Environment.TickCount, key)
+        {
+            RoutedEvent = Keyboard.KeyDownEvent
+        });
+    }
+
+    private static void CheckMinimumSizeExpansion()
+    {
+        const int setWorkArea = 0x002F;
+        const double narrowWidth = 240;
+        var window = new SettingsWindow
+        {
+            AllowsTransparency = true,
+            WindowStyle = WindowStyle.None,
+            Opacity = 0,
+            ShowActivated = false,
+            ShowInTaskbar = false,
+            IsHitTestVisible = false
+        };
+        try
+        {
+            window.Show();
+            PumpLayout();
+            var handle = new WindowInteropHelper(window).Handle;
+            var monitor = DesktopWindow.MonitorForWindow(handle);
+            if (DesktopWindow.GetWorkArea(monitor) is not { } area || window.MinWidth <= narrowWidth)
+            {
+                Console.WriteLine("SKIP  Checking minimum width expansion requires a wider desktop work area");
+                return;
+            }
+
+            window.MinWidth = narrowWidth;
+            window.Width = narrowWidth;
+            PumpLayout();
+            Require(DesktopWindow.GetWindowRect(handle, out var narrow), "Could not read the narrow settings window bounds.");
+            DesktopWindow.MoveAndResize(handle, area.Right - narrow.Width, area.Top, narrow.Width, narrow.Height);
+            PumpLayout();
+            Require(DesktopWindow.GetWindowRect(handle, out narrow) && narrow.Right == area.Right &&
+                DesktopWindow.MonitorForWindow(handle) == monitor, "The narrow fixture must start against the work area's right edge.");
+
+            SendMessage(handle, DesktopWindow.SettingChange, setWorkArea, 0);
+            PumpLayout();
+            Require(DesktopWindow.GetWindowRect(handle, out var expanded) && expanded.Width > narrow.Width &&
+                expanded.Left >= area.Left && expanded.Right <= area.Right,
+                "Increasing the minimum size must clamp the expanded native rectangle to the current work area.");
+            Console.WriteLine("PASS  Restoring a wider minimum keeps the expanded settings window within the work area");
+        }
+        finally
+        {
+            window.CloseForExit();
+        }
+    }
+
+    private static void MeasureSettings(SettingsWindow window, double width, double height)
+    {
+        var content = (FrameworkElement)window.Content;
+        content.Measure(new Size(width, height));
+        content.Arrange(new Rect(0, 0, width, height));
+        PumpLayout();
+    }
+
+    private static void PumpLayout() => Dispatcher.CurrentDispatcher.Invoke(static () => { }, DispatcherPriority.ApplicationIdle);
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition)
+            throw new InvalidOperationException(message);
+    }
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW", ExactSpelling = true)]
+    private static extern nint SendMessage(nint window, uint message, nint wParam, nint lParam);
+}

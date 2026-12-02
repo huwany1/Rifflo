@@ -106,12 +106,33 @@ function Wait-Diagnostics([string]$Description, [scriptblock]$Condition, [int]$S
     Wait-Observation $Description { Get-Diagnostics } $Condition $Seconds
 }
 
+function Get-PlaybackFixtureRuntime {
+    $runtimeRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\.tools\dotnet'))
+    if (Test-Path -LiteralPath (Join-Path $runtimeRoot 'dotnet.exe') -PathType Leaf) { return $runtimeRoot }
+}
+
+function Invoke-PlaybackFixtureExecutable {
+    $previousRuntime = $env:DOTNET_ROOT_X64
+    try {
+        $runtimeRoot = Get-PlaybackFixtureRuntime
+        if ($runtimeRoot) { $env:DOTNET_ROOT_X64 = $runtimeRoot }
+        & $script:fixture @args
+    } finally { $env:DOTNET_ROOT_X64 = $previousRuntime }
+}
+
+function Start-PlaybackFixtureExecutable([string[]]$ArgumentList) {
+    $environment = @{}
+    $runtimeRoot = Get-PlaybackFixtureRuntime
+    if ($runtimeRoot) { $environment.DOTNET_ROOT_X64 = $runtimeRoot }
+    Start-Process -FilePath $script:fixture -ArgumentList $ArgumentList -Environment $environment -WindowStyle Hidden -PassThru
+}
+
 function Start-PlaybackFixture([string]$Slot) {
     $command = Join-Path $script:tempDir "$Slot.json"
     $status = Join-Path $script:tempDir "$Slot.status.json"
     Remove-Item -LiteralPath $status -ErrorAction SilentlyContinue
     $aumid = "Rifflo.Verification.$Slot"
-    $process = Register-TestProcess (Start-Process -FilePath $script:fixture -ArgumentList @("`"$command`"", $aumid, "RiffloFixture$Slot") -WindowStyle Hidden -PassThru)
+    $process = Register-TestProcess (Start-PlaybackFixtureExecutable @("`"$command`"", $aumid, "RiffloFixture$Slot"))
     [pscustomobject]@{ process = $process; aumid = $aumid; command = $command; status = $status }
 }
 
@@ -133,7 +154,7 @@ function Set-Playback([object]$Player, [string]$Title, [string]$File, [string]$S
 }
 
 function Get-PlaybackSessions {
-    $result = (& $script:fixture --sessions | ConvertFrom-Json)
+    $result = (Invoke-PlaybackFixtureExecutable --sessions | ConvertFrom-Json)
     if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate GSMTC sessions.' }
     foreach ($session in $result.sessions) {
         if ($session.sourceAppUserModelId -notlike 'Rifflo.Verification.*' -and $session.title -notin 'Rifflo Edge 200 Hz', 'Rifflo Edge 6000 Hz') {
@@ -145,7 +166,7 @@ function Get-PlaybackSessions {
 }
 
 function Get-AudioSessions {
-    $result = (& $script:fixture --audio-sessions | ConvertFrom-Json)
+    $result = (Invoke-PlaybackFixtureExecutable --audio-sessions | ConvertFrom-Json)
     if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate the default multimedia endpoint audio sessions.' }
     return $result
 }

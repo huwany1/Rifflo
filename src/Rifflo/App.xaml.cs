@@ -76,6 +76,8 @@ public partial class App : Application
 
     internal void SignalInstanceExit() => _instanceExiting?.Set();
 
+    internal void CancelInstanceExit() => _instanceExiting?.Reset();
+
     private static AppSettings? LoadSettings(SettingsStore store)
     {
         while (true)
@@ -99,6 +101,8 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs args)
     {
+        if (_ownsMutex)
+            SignalInstanceExit();
         _settingsWait?.Unregister(null);
         try { _controller?.Dispose(); }
         finally

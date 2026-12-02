@@ -70,6 +70,7 @@ New-Item -ItemType Directory -Force .tools | Out-Null
 Invoke-WebRequest 'https://dot.net/v1/dotnet-install.ps1' -OutFile '.tools\dotnet-install.ps1'
 powershell -NoProfile -ExecutionPolicy Bypass -File '.tools\dotnet-install.ps1' -Version 10.0.404 -Architecture x64 -InstallDir '.tools\dotnet' -NoPath
 $env:Path = "$PWD\.tools\dotnet;$env:Path"
+$env:DOTNET_ROOT_X64 = "$PWD\.tools\dotnet"
 dotnet --version
 ```
 
@@ -106,9 +107,9 @@ dotnet run --project .\tests\Rifflo.OverlayChecks -c Release
 pwsh -NoProfile -File .\scripts\Verify-Rifflo.ps1 -Mode Broadcast -PublishDirectory .\artifacts\publish\win-x64
 ```
 
-使用当前发布包运行其他桌面验收时，也应在同一个 Windows 用户的管理员 PowerShell 中启动测试实例。仅生成测试素材的 `-Mode Fixtures` 可在普通 PowerShell 中运行。
+使用当前发布包运行其他桌面验收时，也应在同一个 Windows 用户的管理员 PowerShell 中启动测试实例。`-Mode Fixtures` 可在普通 PowerShell 中运行。它会启动两个测试播放器并通过当前默认音频设备播放测试音。
 
-使用 `-Mode EdgeSharedTree` 验证 Edge 共用进程树时，退出码 `0` 表示通过，`1` 表示失败，`2` 表示实测环境未满足验收条件。证据目录中的 `environment-limit.json` 会记录缺少的条件。
+运行 `-Mode Edge` 或 `-Mode EdgeSharedTree` 时，退出码 `0` 表示通过，`1` 表示失败，`2` 表示实测环境未满足验收条件。证据目录中的 `environment-limit.json` 会记录缺少的条件。
 
 验证真实酷狗前，先用普通权限打开酷狗并播放第一首测试歌曲。当前发布包的 `Start` 从同账号的管理员 PowerShell 运行，历史普通权限包的 `Start` 从普通 PowerShell 运行。
 

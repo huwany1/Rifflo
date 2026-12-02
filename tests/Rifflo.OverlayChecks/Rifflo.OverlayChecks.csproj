@@ -3,11 +3,14 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
+    <Using Remove="System.Drawing" />
+    <Using Remove="System.Windows.Forms" />
     <Compile Include="../../src/Rifflo/Audio/AudioCaptureStatus.cs" Link="AudioCaptureStatus.cs" />
     <Compile Include="../../src/Rifflo/BroadcastSpectrum.cs" Link="BroadcastSpectrum.cs" />
     <Compile Include="../../src/Rifflo/Media/AudioCompetition.cs" Link="AudioCompetition.cs" />
@@ -37,6 +40,10 @@
     <Compile Include="../../src/Rifflo/Overlay/SpectrumView.cs" Link="SpectrumView.cs" />
     <Compile Include="../../src/Rifflo/Settings/AppSettings.cs" Link="AppSettings.cs" />
     <Compile Include="../../src/Rifflo/Settings/SettingsStore.cs" Link="SettingsStore.cs" />
+    <Compile Include="../../src/Rifflo/Settings/SettingsWindow.xaml.cs" Link="Settings/SettingsWindow.xaml.cs" />
+    <Compile Include="../../src/Rifflo/Settings/SourceOption.cs" Link="Settings/SourceOption.cs" />
+    <Page Include="../../src/Rifflo/Settings/SettingsWindow.xaml" Link="Settings/SettingsWindow.xaml" />
+    <Resource Include="../../src/Rifflo/Assets/Rifflo.ico" Link="Assets/Rifflo.ico" />
     <None Update="KuGouSwitch.tsv" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

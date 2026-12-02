@@ -16,11 +16,13 @@ internal partial class SettingsWindow : Window
     private const int EnterSizeMove = 0x0231;
     private const int ExitSizeMove = 0x0232;
     private const int SetWorkArea = 0x002F;
+    private const double MinimumPinnedLayoutHeight = 220;
 
     private readonly double _minimumWidth;
     private readonly double _minimumHeight;
     private AppSettings _settings = AppSettings.Defaults;
     private string[] _sources = [];
+    private bool _sourceRefreshPending;
     private bool _synchronizing = true;
     private bool _closingForExit;
     private nint _handle;
@@ -97,10 +99,8 @@ internal partial class SettingsWindow : Window
     {
         if (_sources.SequenceEqual(sources, StringComparer.OrdinalIgnoreCase))
             return;
-        _synchronizing = true;
         _sources = sources.ToArray();
         PopulateSources();
-        _synchronizing = false;
     }
 
     public void SetStatus(string text) => PlaybackStatus.Text = text;
@@ -178,11 +178,15 @@ internal partial class SettingsWindow : Window
 
         var monitor = DesktopWindow.MonitorForWindow(_handle);
         if ((DesktopWindow.GetWorkArea(monitor) ?? DesktopWindow.FindPrimaryWorkArea()) is not { } area
-            || !HasSize(area) || !DesktopWindow.GetWindowRect(_handle, out var bounds))
+            || !HasSize(area))
             return;
 
         _workAreaMonitor = monitor;
         SetSizeLimits(area);
+        // WPF can enlarge the native window immediately when its minimum dimensions increase.
+        if (!DesktopWindow.GetWindowRect(_handle, out var bounds))
+            return;
+
         var width = Math.Min(bounds.Width, area.Right - area.Left);
         var height = Math.Min(bounds.Height, area.Bottom - area.Top);
         var left = Math.Clamp(bounds.Left, area.Left, area.Right - width);
@@ -201,57 +205,92 @@ internal partial class SettingsWindow : Window
         MinHeight = Math.Min(_minimumHeight, WorkAreaHeightDip(area));
     }
 
+    private void SettingsLayoutSizeChanged(object sender, SizeChangedEventArgs args)
+    {
+        var useScrollableHeaderAndFooter = args.NewSize.Height < MinimumPinnedLayoutHeight;
+        if (useScrollableHeaderAndFooter == (SettingsHeader.Parent == SettingsContents))
+            return;
+
+        var resetWasFocused = ResetDefaults.IsKeyboardFocused;
+        if (useScrollableHeaderAndFooter)
+        {
+            SettingsLayout.Children.Remove(SettingsHeader);
+            SettingsLayout.Children.Remove(SettingsFooter);
+            SettingsContents.Children.Insert(0, SettingsHeader);
+            SettingsContents.Children.Add(SettingsFooter);
+        }
+        else
+        {
+            SettingsContents.Children.Remove(SettingsHeader);
+            SettingsContents.Children.Remove(SettingsFooter);
+            SettingsLayout.Children.Insert(0, SettingsHeader);
+            SettingsLayout.Children.Insert(1, SettingsFooter);
+        }
+
+        if (resetWasFocused)
+            ResetDefaults.Focus();
+    }
+
     private void PopulateSources()
     {
+        if (PreferredSource.IsDropDownOpen)
+        {
+            _sourceRefreshPending = true;
+            return;
+        }
+
+        _sourceRefreshPending = false;
         var options = SourceOption.Create(_sources, _settings.PreferredSource);
+        var wasSynchronizing = _synchronizing;
+        _synchronizing = true;
         PreferredSource.ItemsSource = options;
         PreferredSource.SelectedItem = options.First(option => string.Equals(option.Id, _settings.PreferredSource, StringComparison.OrdinalIgnoreCase));
+        _synchronizing = wasSynchronizing;
+    }
+
+    private void PreferredSourceDropDownClosed(object? sender, EventArgs args)
+    {
+        if (_sourceRefreshPending)
+            PopulateSources();
     }
 
     public static string FormatSource(string source) => SourceOption.ShortName(source);
 
     private void OptionsChanged(object sender, RoutedEventArgs args)
     {
-        if (_synchronizing)
+        if (_synchronizing || sender is not FrameworkElement control)
             return;
-        OptionsUpdated?.Invoke(_settings with
+
+        var changed = control.Name switch
         {
-            Layout = LayoutOption.SelectedValue is OverlayLayout layout ? layout : _settings.Layout,
-            TextWidth = TextWidthSlider.Value,
-            ScrollMode = ScrollModeOption.SelectedValue is CaptionScrollMode scrollMode ? scrollMode : _settings.ScrollMode,
-            PositionLocked = PositionLockedOption.IsChecked == true,
-            ShowArtist = ShowArtist.IsChecked == true,
-            FontSize = FontSizeSlider.Value,
-            Opacity = OpacitySlider.Value / 100,
-            BarCount = (int)BarCountSlider.Value,
-            SpectrumEnabled = SpectrumEnabled.IsChecked == true,
-            LiveCaptureEnabled = LiveCaptureEnabled.IsChecked == true,
-            BroadcastBackground = BroadcastBackgroundOption.SelectedValue is BroadcastBackground background ? background : _settings.BroadcastBackground,
-            Sensitivity = SensitivitySlider.Value,
-            Topmost = TopmostOption.IsChecked == true,
-            PreferredSource = PreferredSource.SelectedValue as string ?? ""
-        });
-    }
-
-    private void AnimationFrameRateChanged(object sender, RoutedEventArgs args)
-    {
-        if (!_synchronizing)
-        {
-            var frameRate = Animation60Fps.IsChecked == true ? AppSettings.HighAnimationFrameRate : AppSettings.DefaultAnimationFrameRate;
-            OptionsUpdated?.Invoke(_settings with { AnimationFrameRate = frameRate });
-        }
-    }
-
-    private void BroadcastCaptureChanged(object sender, RoutedEventArgs args)
-    {
-        if (!_synchronizing)
-            OptionsUpdated?.Invoke(_settings with { BroadcastCaptureEnabled = BroadcastCaptureOption.IsChecked == true });
-    }
-
-    private void ObsBrowserSourceChanged(object sender, RoutedEventArgs args)
-    {
-        if (!_synchronizing)
-            OptionsUpdated?.Invoke(_settings with { ObsBrowserSourceEnabled = ObsBrowserSourceOption.IsChecked == true });
+            nameof(LayoutOption) when LayoutOption.SelectedValue is OverlayLayout layout =>
+                _settings with { Layout = layout },
+            nameof(TextWidthSlider) => _settings with { TextWidth = TextWidthSlider.Value },
+            nameof(ScrollModeOption) when ScrollModeOption.SelectedValue is CaptionScrollMode scrollMode =>
+                _settings with { ScrollMode = scrollMode },
+            nameof(Animation60Fps) => _settings with
+            {
+                AnimationFrameRate = Animation60Fps.IsChecked == true ? AppSettings.HighAnimationFrameRate : AppSettings.DefaultAnimationFrameRate
+            },
+            nameof(PositionLockedOption) => _settings with { PositionLocked = PositionLockedOption.IsChecked == true },
+            nameof(ShowArtist) => _settings with { ShowArtist = ShowArtist.IsChecked == true },
+            nameof(FontSizeSlider) => _settings with { FontSize = FontSizeSlider.Value },
+            nameof(OpacitySlider) => _settings with { Opacity = OpacitySlider.Value / 100 },
+            nameof(BarCountSlider) => _settings with { BarCount = (int)BarCountSlider.Value },
+            nameof(SpectrumEnabled) => _settings with { SpectrumEnabled = SpectrumEnabled.IsChecked == true },
+            nameof(LiveCaptureEnabled) => _settings with { LiveCaptureEnabled = LiveCaptureEnabled.IsChecked == true },
+            nameof(BroadcastCaptureOption) => _settings with { BroadcastCaptureEnabled = BroadcastCaptureOption.IsChecked == true },
+            nameof(BroadcastBackgroundOption) when BroadcastBackgroundOption.SelectedValue is BroadcastBackground background =>
+                _settings with { BroadcastBackground = background },
+            nameof(ObsBrowserSourceOption) => _settings with { ObsBrowserSourceEnabled = ObsBrowserSourceOption.IsChecked == true },
+            nameof(SensitivitySlider) => _settings with { Sensitivity = SensitivitySlider.Value },
+            nameof(TopmostOption) => _settings with { Topmost = TopmostOption.IsChecked == true },
+            nameof(PreferredSource) when PreferredSource.SelectedValue is string source =>
+                _settings with { PreferredSource = source },
+            _ => null
+        };
+        if (changed is not null)
+            OptionsUpdated?.Invoke(changed);
     }
 
     private void CopyObsBrowserSourceUrl_Click(object sender, RoutedEventArgs args)

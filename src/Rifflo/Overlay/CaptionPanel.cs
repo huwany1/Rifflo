@@ -125,13 +125,13 @@ internal sealed class CaptionPanel : FrameworkElement
     {
         var pixelsPerDip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
         var width = Math.Min(_targetWidth, availableSize.Width);
-        var height = SelectLine(width, pixelsPerDip);
+        var height = SelectLine(width, pixelsPerDip, availableSize.Height);
         if (_restart)
         {
             _restart = false;
             RestartScroll();
         }
-        return new Size(width, Math.Ceiling(height * pixelsPerDip) / pixelsPerDip);
+        return new Size(width, Math.Min(availableSize.Height, Math.Ceiling(height * pixelsPerDip) / pixelsPerDip));
     }
 
     protected override Size ArrangeOverride(Size finalSize)
@@ -139,7 +139,7 @@ internal sealed class CaptionPanel : FrameworkElement
         if (_viewportWidth != finalSize.Width)
         {
             _viewportWidth = finalSize.Width;
-            SelectLine(_viewportWidth, VisualTreeHelper.GetDpi(this).PixelsPerDip);
+            SelectLine(_viewportWidth, VisualTreeHelper.GetDpi(this).PixelsPerDip, _measuredHeightLimit);
             RestartScroll();
         }
         _translation.Y = Math.Max(0, (finalSize.Height - (_line?.Height ?? 0)) / 2);
@@ -158,20 +158,22 @@ internal sealed class CaptionPanel : FrameworkElement
         drawing.Pop();
     }
 
-    private double SelectLine(double width, double pixelsPerDip)
+    private double SelectLine(double width, double pixelsPerDip, double heightLimit)
     {
-        var heightLimit = Height;
         if (!_measuredHeightLimit.Equals(heightLimit))
         {
+            if (_staticLine is { } previous && (previous.Height > heightLimit || previous.Height == _measuredHeightLimit))
+            {
+                _staticLine = _marqueeLine = _fittedLine = null;
+                _restart = true;
+            }
             _measuredHeightLimit = heightLimit;
-            _staticLine = _marqueeLine = _fittedLine = null;
-            _restart = true;
         }
 
         if (_staticLine is null)
         {
             var natural = CaptionDrawing.Create(_title, _artist, _fontSize, _foreground, pixelsPerDip);
-            // Broadcast reserves a fixed caption height. Fit tall glyphs before deciding whether to scroll.
+            // Fit tall glyphs inside the layout before deciding whether to scroll.
             _staticLine = natural.Width > 0 && natural.Height > heightLimit
                 ? natural.ScaleTo(natural.Width * heightLimit / natural.Height, heightLimit)
                 : natural;

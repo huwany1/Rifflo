@@ -12,6 +12,7 @@ internal sealed class OverlayLayoutPanel : Panel
     private readonly SpectrumView _spectrum;
     private OverlayLayout _layout;
     private double _horizontalGap = HorizontalGap;
+    private double _verticalGap = VerticalGap;
 
     public OverlayLayoutPanel(CaptionPanel caption, SpectrumView spectrum)
     {
@@ -30,12 +31,13 @@ internal sealed class OverlayLayoutPanel : Panel
         InvalidateMeasure();
     }
 
-    internal static double WorkAreaContentWidth(WorkArea area, double horizontalInsets, bool reserveDefaultMargin)
+    internal static Size WorkAreaContentSize(WorkArea area, Size insets, bool reserveDefaultMargin)
     {
         var reservedPixels = reserveDefaultMargin ? PlacementMath.ToPixels(PlacementMath.MarginDip, area.Dpi) : 0;
-        var reservedWidth = reservedPixels * 96.0 / area.Dpi;
+        var reservedMargin = reservedPixels * 96.0 / area.Dpi;
         // Keep one DIP for rounding the window chrome and content to physical pixels.
-        return Math.Max(0, area.WidthDip - reservedWidth - horizontalInsets - 1);
+        return new Size(Math.Max(0, area.WidthDip - reservedMargin - insets.Width - 1),
+            Math.Max(0, area.HeightDip - reservedMargin - insets.Height - 1));
     }
 
     private bool IsHorizontal => _layout is OverlayLayout.CaptionLeft or OverlayLayout.SpectrumLeft;
@@ -49,20 +51,24 @@ internal sealed class OverlayLayoutPanel : Panel
             return _caption.DesiredSize;
         }
 
-        var width = availableSize.Width;
+        var (width, height) = (availableSize.Width, availableSize.Height);
         _horizontalGap = Math.Min(HorizontalGap, width / 3);
-        // Give the caption room for a glyph even when the working area is very narrow.
+        // Reserve room for the caption when the working area is cramped.
         var captionMinimum = Math.Min(48, width / 2);
         var spectrumWidth = IsHorizontal ? Math.Max(0, width - _horizontalGap - captionMinimum) : width;
-        _spectrum.Measure(new Size(spectrumWidth, availableSize.Height));
+        var spectrumHeight = IsHorizontal ? height : height - Math.Min(24, height / 2);
+        _spectrum.Measure(new Size(spectrumWidth, spectrumHeight));
         var spectrum = _spectrum.DesiredSize;
         var captionWidth = IsHorizontal ? Math.Max(0, width - _horizontalGap - spectrum.Width) : width;
-        _caption.Measure(new Size(captionWidth, availableSize.Height));
+        var remainingHeight = Math.Max(0, height - spectrum.Height);
+        _verticalGap = Math.Min(VerticalGap, remainingHeight / 3);
+        var captionHeight = IsHorizontal ? height : remainingHeight - _verticalGap;
+        _caption.Measure(new Size(captionWidth, captionHeight));
         var caption = _caption.DesiredSize;
 
         return IsHorizontal
             ? new Size(caption.Width + _horizontalGap + spectrum.Width, Math.Max(caption.Height, spectrum.Height))
-            : new Size(Math.Max(caption.Width, spectrum.Width), caption.Height + VerticalGap + spectrum.Height);
+            : new Size(Math.Max(caption.Width, spectrum.Width), caption.Height + _verticalGap + spectrum.Height);
     }
 
     protected override Size ArrangeOverride(Size finalSize)
@@ -87,7 +93,7 @@ internal sealed class OverlayLayoutPanel : Panel
         else
         {
             first.Arrange(new Rect(new Point(0, 0), firstSize));
-            second.Arrange(new Rect(new Point(0, firstSize.Height + VerticalGap), secondSize));
+            second.Arrange(new Rect(new Point(0, firstSize.Height + _verticalGap), secondSize));
         }
         return finalSize;
     }

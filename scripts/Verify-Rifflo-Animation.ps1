@@ -218,7 +218,7 @@ function Measure-DesktopPixels([string]$Scene, [int]$Rate) {
     $snapshot = Get-Diagnostics
     $window = Find-RiffloWindow $script:rifflo 'Rifflo 桌面悬浮窗'
     $bounds = $window.Bounds
-    $background = Register-TestProcess (Start-Process -FilePath $script:fixture -WindowStyle Hidden -PassThru -ArgumentList @(
+    $background = Register-TestProcess (Start-PlaybackFixtureExecutable @(
         '--surface', ($bounds.Left - 10), ($bounds.Top - 10),
         ($bounds.Right - $bounds.Left + 20), ($bounds.Bottom - $bounds.Top + 20), 'dark',
         ('"{0}"' -f (Join-Path $script:tempDir 'pixel-background-clicks.txt'))
@@ -909,7 +909,7 @@ try {
     if (!(Test-Path -LiteralPath $dotnet)) { $dotnet = (Get-Command dotnet).Source }
     & $dotnet build $fixtureProject -c Release --nologo
     if ($LASTEXITCODE -ne 0) { throw 'Building the Windows playback fixture failed.' }
-    & $script:fixture --generate-animation $script:tempDir
+    Invoke-PlaybackFixtureExecutable --generate-animation $script:tempDir
     if ($LASTEXITCODE -ne 0) { throw 'Generating the varying playback fixture failed.' }
     Initialize-DesktopInspection
     $session = (Get-Process -Id $PID).SessionId
@@ -918,7 +918,7 @@ try {
         throw 'The benchmark requires the interactive desktop and Explorer tray.'
     }
     $releaseDll = Join-Path (Split-Path $script:exe) 'Rifflo.dll'
-    $renderEndpoints = (& $script:fixture --render-endpoints | ConvertFrom-Json)
+    $renderEndpoints = (Invoke-PlaybackFixtureExecutable --render-endpoints | ConvertFrom-Json)
     $defaultAudioOutput = $renderEndpoints.devices | Where-Object id -EQ $renderEndpoints.defaultDeviceId | Select-Object -ExpandProperty name -First 1
     $userConfig = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Rifflo\settings.json'
     $userConfigBefore = if (Test-Path -LiteralPath $userConfig) { (Get-FileHash -LiteralPath $userConfig).Hash }

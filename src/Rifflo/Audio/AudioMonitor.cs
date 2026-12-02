@@ -316,7 +316,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
         var active = capture.ReadBands(destination, sensitivity, now, out var approved, out readGeneration);
         var latest = Volatile.Read(ref view);
         if (!ReferenceEquals(capture, latest.Capture) || latest.Status.State != AudioCaptureState.Live ||
-            (approved && !capture.IsApproved))
+            (approved && !capture.IsApproved) || (readGeneration != 0 && readGeneration != capture.SampleGeneration))
         {
             Array.Clear(destination);
             readGeneration = 0;
@@ -660,7 +660,8 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
                 }
                 return;
             }
-            catch (Exception error) when (!request.Token.IsCancellationRequested)
+            catch (OperationCanceledException) when (!request.IsCurrent) { return; }
+            catch (Exception error)
             {
                 Debug.WriteLine(error);
                 if (IsValid(evidence))
@@ -730,8 +731,12 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
                     ChangeState(AudioCaptureState.Muted);
                     return;
                 case MatchState.Ambiguous:
-                    Fail(match.Reason == MatchReason.UntrustedSignature
-                        ? AudioCaptureReason.UntrustedIdentity : AudioCaptureReason.AmbiguousSource);
+                    Fail(match.Reason switch
+                    {
+                        MatchReason.UntrustedSignature => AudioCaptureReason.UntrustedIdentity,
+                        MatchReason.VolumeUnavailable => AudioCaptureReason.CaptureFailed,
+                        _ => AudioCaptureReason.AmbiguousSource
+                    });
                     return;
                 case MatchState.Missing when match.Reason == MatchReason.UntrustedSignature:
                     Fail(AudioCaptureReason.UntrustedIdentity);
@@ -758,7 +763,8 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
                 if (state != AudioCaptureState.Fallback)
                     ChangeState(AudioCaptureState.Connecting);
                 try { capture = await ActivateAsync(target, match, evidence).ConfigureAwait(false); }
-                catch (Exception error) when (!request.Token.IsCancellationRequested) { Debug.WriteLine(error); }
+                catch (OperationCanceledException) when (!request.IsCurrent) { return; }
+                catch (Exception error) { Debug.WriteLine(error); }
 
                 if (!IsValid(evidence))
                 {

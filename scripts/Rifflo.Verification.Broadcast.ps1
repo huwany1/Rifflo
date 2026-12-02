@@ -141,7 +141,7 @@ function Assert-BroadcastProcess {
     $actualPath = $script:rifflo.MainModule.FileName
     $expectedImageHash = (Get-FileHash -LiteralPath $script:publishedExe -Algorithm SHA256).Hash
     $actualImageHash = (Get-FileHash -LiteralPath $actualPath -Algorithm SHA256).Hash
-    $token = & $script:fixture --integrity $script:rifflo.Id | ConvertFrom-Json
+    $token = Invoke-PlaybackFixtureExecutable --integrity $script:rifflo.Id | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'Reading the published process token failed.' }
     Add-Assertion 'test process runs the requested release image bytes with an elevated token' (
         $actualPath -eq $script:exe -and $actualImageHash -eq $expectedImageHash -and

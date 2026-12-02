@@ -38,10 +38,18 @@ internal sealed class AudioEndpointSessions : IDisposable
         var nextOutputs = new HashSet<string>(StringComparer.Ordinal);
         foreach (var endpoint in endpoints)
         {
-            var device = new DeviceSessions(endpoint, () => changed(AudioSourceChange.Session));
+            string endpointId;
+            try { endpointId = endpoint.ID; }
+            catch
+            {
+                DisposeSafely(endpoint);
+                throw;
+            }
+
+            var device = new DeviceSessions(endpoint, endpointId, () => changed(AudioSourceChange.Session));
             devices.Add(device);
-            nextOutputs.Add(device.EndpointId);
             device.Start();
+            nextOutputs.Add(endpointId);
         }
         Volatile.Write(ref activeOutputs, nextOutputs);
     }
@@ -125,13 +133,12 @@ internal sealed class AudioEndpointSessions : IDisposable
         catch (Exception error) { Debug.WriteLine(error); }
     }
 
-    private sealed class DeviceSessions(MMDevice device, Action changed) : IDisposable
+    private sealed class DeviceSessions(MMDevice device, string endpointId, Action changed) : IDisposable
     {
         private readonly object pendingGate = new();
         private readonly Queue<AudioSessionControl> pending = [];
         private readonly Dictionary<string, (AudioSessionControl Control, SessionEvents Events)> sessions = new(StringComparer.Ordinal);
         private readonly AudioMuteState endpointMute = new(changed);
-        public string EndpointId { get; } = device.ID;
         private AudioSessionManager? manager;
         private AudioEndpointVolume? endpointVolume;
         private bool disposed;
@@ -175,9 +182,7 @@ internal sealed class AudioEndpointSessions : IDisposable
                     var id = session.GetSessionInstanceIdentifier;
                     if (!sessions.ContainsKey(id))
                     {
-                        var events = new SessionEvents(changed);
-                        session.RegisterEventClient(events);
-                        sessions.Add(id, (session, events));
+                        sessions.Add(id, (session, new SessionEvents(changed)));
                         return;
                     }
                 }
@@ -205,6 +210,11 @@ internal sealed class AudioEndpointSessions : IDisposable
             endpointMute.Initialize(deviceMuted);
             foreach (var (id, (session, events)) in sessions)
             {
+                // A failed callback registration can be retried on the next inspection.
+                // The active session still counts when reading the current mute state.
+                try { session.RegisterEventClient(events); }
+                catch (Exception error) { Debug.WriteLine(error); }
+
                 try
                 {
                     var state = session.State;
@@ -215,16 +225,8 @@ internal sealed class AudioEndpointSessions : IDisposable
 
                     uint pid = session.GetProcessID;
                     if (pid != 0)
-                    {
-                        bool muted = deviceMuted;
-                        if (!deviceMuted)
-                        {
-                            var volume = session.SimpleAudioVolume;
-                            muted = volume.Mute || volume.Volume == 0;
-                            events.Mute.Initialize(muted);
-                        }
-                        result.Add(new(pid, muted, EndpointId, includeLevels ? ReadPeak(session) : null));
-                    }
+                        result.Add(new(pid, deviceMuted ? true : ReadSessionMute(session, events.Mute), endpointId,
+                            includeLevels ? ReadPeak(session) : null));
                 }
                 catch (Exception error) { Debug.WriteLine(error); }
             }
@@ -233,6 +235,22 @@ internal sealed class AudioEndpointSessions : IDisposable
             {
                 DisposeSafely(sessions[id].Control);
                 sessions.Remove(id);
+            }
+        }
+
+        private static bool? ReadSessionMute(AudioSessionControl session, AudioMuteState muteState)
+        {
+            try
+            {
+                var volume = session.SimpleAudioVolume;
+                bool muted = volume.Mute || volume.Volume == 0;
+                muteState.Initialize(muted);
+                return muted;
+            }
+            catch (Exception error)
+            {
+                Debug.WriteLine(error);
+                return null;
             }
         }
 

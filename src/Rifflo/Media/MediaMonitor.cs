@@ -265,10 +265,8 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             if (sessions.TryGetValue(handle, out var tracked))
             {
                 tracked.Source = source;
-                if (!tracked.PlaybackSubscribed && SubscribePlayback(tracked))
-                    RefreshPlayback(tracked, observedAt);
-                if (!tracked.MetadataSubscribed && SubscribeMetadata(tracked))
-                    ReadMetadata(tracked);
+                RecoverSubscriptions(tracked, observedAt);
+                ScheduleSessionRecovery(tracked);
                 continue;
             }
 
@@ -298,6 +296,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             if (!retainingMetadata)
                 session.Title = session.Artist = "";
             ReadMetadata(session);
+            ScheduleSessionRecovery(session);
         }
 
         PublishSources();
@@ -310,6 +309,53 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
 
     private bool SubscribeMetadata(Session session) =>
         session.MetadataSubscribed = TryWinRtAction(() => session.Handle.MediaPropertiesChanged += MediaPropertiesChanged);
+
+    private bool RecoverSubscriptions(Session session, long observedAt)
+    {
+        bool recoveredPlayback = !session.PlaybackSubscribed && SubscribePlayback(session);
+        if (recoveredPlayback)
+            RefreshPlayback(session, observedAt);
+
+        bool recoveredMetadata = !session.MetadataSubscribed && SubscribeMetadata(session);
+        if (recoveredMetadata)
+            ReadMetadata(session);
+
+        return recoveredPlayback || recoveredMetadata;
+    }
+
+    private void ScheduleSessionRecovery(Session session)
+    {
+        if (session.PlaybackSubscribed && session.MetadataSubscribed && session.Source.Length != 0)
+        {
+            StopSessionRecovery(session);
+            session.SessionRecoveryDelay = InitialConnectionRetryDelay;
+            return;
+        }
+        if (session.SessionRecoveryTimer is not null)
+            return;
+
+        Timer? retry = null;
+        retry = new Timer(_ => PostTimed(observedAt =>
+        {
+            if (!ReferenceEquals(session.SessionRecoveryTimer, retry))
+                return;
+
+            StopSessionRecovery(session);
+            bool recovered = RecoverSource(session);
+            recovered |= RecoverSubscriptions(session, observedAt);
+            ScheduleSessionRecovery(session);
+            if (recovered)
+                PublishSelection(observedAt);
+        }), null, session.SessionRecoveryDelay, Timeout.Infinite);
+        session.SessionRecoveryTimer = retry;
+        session.SessionRecoveryDelay = Math.Min(session.SessionRecoveryDelay * 2, MaximumConnectionRetryDelay);
+    }
+
+    private static void StopSessionRecovery(Session session)
+    {
+        session.SessionRecoveryTimer?.Dispose();
+        session.SessionRecoveryTimer = null;
+    }
 
     private void PublishSources()
     {
@@ -886,6 +932,8 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         if (session.MetadataSubscribed)
             IgnoreWinRtFailure(() => session.Handle.MediaPropertiesChanged -= MediaPropertiesChanged);
         session.PlaybackSubscribed = session.MetadataSubscribed = false;
+        StopSessionRecovery(session);
+        session.SessionRecoveryDelay = InitialConnectionRetryDelay;
         ResetPlaybackRetry(session);
         CancelMetadata(session);
         session.MetadataCancellation = null;
@@ -1045,6 +1093,8 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         public string Source { get; set; } = source;
         public bool PlaybackSubscribed { get; set; }
         public bool MetadataSubscribed { get; set; }
+        public Timer? SessionRecoveryTimer { get; set; }
+        public int SessionRecoveryDelay { get; set; } = InitialConnectionRetryDelay;
         public PlayState State { get; set; }
         public long? PlaybackFailureSince { get; set; }
         public Timer? PlaybackRetryTimer { get; set; }

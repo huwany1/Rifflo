@@ -14,6 +14,7 @@ const canvas = document.getElementById("output");
 const context = canvas.getContext("2d", { alpha: true, colorSpace: "srgb" });
 const image = context.createImageData(canvas.width, canvas.height);
 const rgba = image.data;
+let hasFrame = false;
 
 // WPF supplies premultiplied BGRA. Canvas ImageData expects straight RGBA;
 // putImageData premultiplies again when it stores the pixel.
@@ -34,8 +35,14 @@ function present(frame) {
         rgba[pixel + 2] = straight[row + bgra[pixel]];
         rgba[pixel + 3] = alpha;
     }
+    hasFrame = true;
     context.putImageData(image, 0, 0);
 }
+
+// A paused or waiting source may receive only heartbeats after the canvas is restored.
+canvas.addEventListener("contextrestored", () => {
+    if (hasFrame) context.putImageData(image, 0, 0);
+});
 
 let socket;
 let probe;
@@ -43,10 +50,23 @@ let retry;
 let watchdog;
 let lastMessage;
 
+const workers = navigator.serviceWorker;
+const registerOfflineShell = () => workers.register("/offline.js", { updateViaCache: "none" }).catch(() => {});
+let offlineRegistration = workers ? registerOfflineShell() : null;
+
+function retryOfflineRegistration() {
+    if (!offlineRegistration || workers.controller) return;
+    // The service may have stopped before the first request for the worker reached it.
+    offlineRegistration = offlineRegistration.then(() => {
+        if (!workers.controller) return registerOfflineShell();
+    });
+}
+
 function disconnect(connection) {
     if (socket !== connection) return;
     socket = undefined;
     clearInterval(watchdog);
+    hasFrame = false;
     context.clearRect(0, 0, canvas.width, canvas.height);
     connection.close();
     retry = setTimeout(connect, 500);
@@ -62,7 +82,8 @@ async function connect() {
     let ready = false;
     try {
         const response = await fetch("/ready", { cache: "no-store", redirect: "error", signal: request.signal });
-        ready = response.status === 204 && response.headers.get("X-Rifflo-Obs-Ready") === "1";
+        ready = response.status === 204 && response.headers.get("X-Rifflo-Obs-Ready") === "1"
+            && response.headers.get("X-Rifflo-Obs-Frame-Available") !== "0";
     } catch {
         // Rifflo can be closed while a cached page is waiting.
     } finally {
@@ -84,7 +105,9 @@ async function connect() {
     }, 500);
 
     connection.onopen = () => {
-        if (socket === connection) connection.send("ready");
+        if (socket !== connection) return;
+        connection.send("ready");
+        retryOfflineRegistration();
     };
     connection.onmessage = ({ data }) => {
         if (socket !== connection) return;
@@ -106,6 +129,5 @@ window.addEventListener("pagehide", () => {
     clearTimeout(retry);
 });
 window.addEventListener("pageshow", connect);
-navigator.serviceWorker?.register("/offline.js", { updateViaCache: "none" }).catch(() => {});
 </script>
 </html>

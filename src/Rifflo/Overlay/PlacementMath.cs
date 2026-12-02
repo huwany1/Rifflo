@@ -5,6 +5,7 @@ namespace Rifflo.Overlay;
 internal readonly record struct WorkArea(int Left, int Top, int Right, int Bottom, uint Dpi, string? MonitorId = null)
 {
     internal double WidthDip => (Right - Left) * 96.0 / Dpi;
+    internal double HeightDip => (Bottom - Top) * 96.0 / Dpi;
 
     internal bool MatchesMonitor(OverlayPosition position) => position.MonitorId is null ||
         string.Equals(position.MonitorId, MonitorId, StringComparison.OrdinalIgnoreCase);

@@ -62,10 +62,12 @@ internal static class Program
         CheckTrackRevision();
         CheckLayout();
         CheckDefaultMarginOnNarrowScreen();
+        CheckTallCaptionWorkArea();
         CheckSpectrumDrawing();
         CheckSpectrumModes();
         CheckPresetAnimation();
         CheckSpectrumSettings();
+        SettingsWindowChecks.Run();
         PlaybackTransitionChecks.Run();
         BroadcastCaptureWindowChecks.Run();
         BroadcastRenderingChecks.CheckChromaMatte();
@@ -610,7 +612,7 @@ internal static class Program
             layout.SetLayout(OverlayLayout.SpectrumLeft);
             var windowContent = new Border { Child = layout, Padding = new Thickness(12, 7, 12, 8), BorderThickness = new Thickness(1) };
 
-            layout.MaxWidth = OverlayLayoutPanel.WorkAreaContentWidth(work, insets, reserveDefaultMargin: true);
+            layout.MaxWidth = OverlayLayoutPanel.WorkAreaContentSize(work, new Size(insets, 0), reserveDefaultMargin: true).Width;
             Arrange(windowContent);
             var margin = PlacementMath.ToPixels(24, dpi);
             var windowWidth = PlacementMath.ToPixels(windowContent.ActualWidth, dpi);
@@ -622,12 +624,52 @@ internal static class Program
             Require(caption.ActualWidth > 0 && spectrum.ActualWidth > 0, $"{dpi} DPI narrow horizontal layout retains both controls");
 
             var availableWidth = layout.MaxWidth;
-            layout.MaxWidth = OverlayLayoutPanel.WorkAreaContentWidth(work, insets, reserveDefaultMargin: false);
+            layout.MaxWidth = OverlayLayoutPanel.WorkAreaContentSize(work, new Size(insets, 0), reserveDefaultMargin: false).Width;
             Check(margin * 96.0 / dpi, layout.MaxWidth - availableWidth, $"{dpi} DPI saved-position layout can use the extra width");
         }
 
         var smallerThanInsets = new WorkArea(0, 0, 25, 100, 96);
-        Check(0, OverlayLayoutPanel.WorkAreaContentWidth(smallerThanInsets, insets, reserveDefaultMargin: true), "tiny width is bounded by zero");
+        Check(0, OverlayLayoutPanel.WorkAreaContentSize(smallerThanInsets, new Size(insets, 0), reserveDefaultMargin: true).Width,
+            "tiny width is bounded by zero");
+    }
+
+    private static void CheckTallCaptionWorkArea()
+    {
+        foreach (var workAreaHeight in new[] { 240, 84 })
+        foreach (var direction in Enum.GetValues<OverlayLayout>())
+        {
+            var work = new WorkArea(20, 40, 660, 40 + workAreaHeight, 120);
+            var scale = work.Dpi / 96.0;
+            var margin = PlacementMath.ToPixels(PlacementMath.MarginDip, work.Dpi);
+            var limit = OverlayLayoutPanel.WorkAreaContentSize(work, new Size(26, 17), reserveDefaultMargin: true);
+            var caption = new CaptionPanel();
+            caption.SetAppearance(36, Brushes.White);
+            caption.SetTrack("A" + new string('\u0301', 100) + " song", "Artist");
+            var spectrum = new SpectrumView();
+            var layout = new OverlayLayoutPanel(caption, spectrum);
+            layout.SetLayout(direction);
+            var content = new Border { Child = layout, Padding = new Thickness(12, 7, 12, 8), BorderThickness = new Thickness(1), UseLayoutRounding = true };
+            VisualTreeHelper.SetRootDpi(content, new DpiScale(scale, scale));
+            Arrange(content);
+            Require(content.ActualHeight > work.HeightDip, "the caption has enough ink to exceed the entire test work area");
+            var unscaledWidth = caption.ContentWidth;
+
+            layout.MaxWidth = limit.Width;
+            layout.MaxHeight = limit.Height;
+            content.InvalidateMeasure();
+            Arrange(content);
+            var windowHeight = PlacementMath.ToPixels(content.ActualHeight, work.Dpi);
+            var placement = PlacementMath.Resolve(null, null, work, content.ActualWidth, content.ActualHeight);
+            Require(placement.Position.Y >= work.Top && placement.Position.Y + windowHeight <= work.Bottom - margin,
+                $"{direction} retains the default lower margin in a {workAreaHeight}px work area "
+                + $"(top {placement.Position.Y}, window height {windowHeight}px, layout {layout.ActualHeight} DIP, limit {limit.Height} DIP)");
+            Require(caption.ActualHeight > 0 && caption.ContentWidth > 0 && caption.ContentWidth < unscaledWidth,
+                $"{direction} scales the tall drawing in a {workAreaHeight}px work area");
+            Require(spectrum.ActualHeight > 0 && VisualTreeHelper.GetOffset(spectrum).Y + spectrum.ActualHeight <= layout.ActualHeight + 1e-6,
+                $"{direction} keeps the entire spectrum inside the {workAreaHeight}px work area");
+            if (workAreaHeight == 240)
+                Check(28, spectrum.ActualHeight, $"{direction} preserves the spectrum height when it fits");
+        }
     }
 
     private static void Arrange(FrameworkElement element)

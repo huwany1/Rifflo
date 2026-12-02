@@ -26,6 +26,7 @@ internal sealed class BroadcastNativeWindow : IDisposable
     private const uint ShowWindowFlag = 0x0040;
     private const uint UsePerPixelAlpha = 0x00000002;
     private const uint UseConstantAlpha = 0x00000002;
+    private const uint InvalidateClient = 0x0001;
     // A nonzero alpha keeps composited window capture usable while changing desktop channels by at most one step.
     internal const byte DesktopOpacity = 1;
     private const int Width = BroadcastWindow.Width;
@@ -35,7 +36,8 @@ internal sealed class BroadcastNativeWindow : IDisposable
     private static readonly WindowProc Callback = WindowMessage;
     private static readonly ConcurrentDictionary<nint, BroadcastNativeWindow> Windows = new();
     private static readonly nint Module = GetModuleHandle(null);
-    private static readonly Lazy<ushort> WindowClass = new(RegisterWindowClass);
+    private static readonly object WindowClassLock = new();
+    private static ushort _windowClass;
     private nint _dc;
     private nint _bitmap;
     private nint _previousBitmap;
@@ -59,7 +61,7 @@ internal sealed class BroadcastNativeWindow : IDisposable
             _previousBitmap = CheckHandle(SelectObject(_dc, _bitmap));
             Pixels = pixels;
             var origin = GetOrigin();
-            Handle = CheckHandle(CreateWindowEx(BaseStyle, WindowClass.Value, BroadcastWindow.Title, Popup,
+            Handle = CheckHandle(CreateWindowEx(BaseStyle, GetWindowClass(), BroadcastWindow.Title, Popup,
                 origin.X, origin.Y, Width, Height, 0, 0, Module, 0));
             Windows.TryAdd(Handle, this);
             AvoidRoundedCorners(Handle);
@@ -98,9 +100,9 @@ internal sealed class BroadcastNativeWindow : IDisposable
             if (!UpdateLayeredWindow(Handle, 0, 0, ref size, _dc, ref origin, 0, ref blend, UsePerPixelAlpha))
                 throw new Win32Exception();
         }
-        else
+        else if (!RedrawWindow(Handle, 0, 0, InvalidateClient))
         {
-            InvalidateRect(Handle, 0, false);
+            throw new Win32Exception();
         }
     }
 
@@ -185,6 +187,17 @@ internal sealed class BroadcastNativeWindow : IDisposable
 
     private static nint CheckHandle(nint handle) =>
         handle != 0 && handle != -1 ? handle : throw new Win32Exception();
+
+    private static ushort GetWindowClass()
+    {
+        lock (WindowClassLock)
+        {
+            if (_windowClass == 0)
+                _windowClass = RegisterWindowClass();
+
+            return _windowClass;
+        }
+    }
 
     private static ushort RegisterWindowClass()
     {
@@ -317,8 +330,8 @@ internal sealed class BroadcastNativeWindow : IDisposable
     private static extern bool SetWindowPos(nint window, nint insertAfter, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
     private static extern nint SetWindowLongPtr(nint window, int index, nint value);
-    [DllImport("user32.dll")]
-    private static extern bool InvalidateRect(nint window, nint rect, bool erase);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool RedrawWindow(nint window, nint rect, nint region, uint flags);
     [DllImport("user32.dll")]
     private static extern nint BeginPaint(nint window, out PaintInfo paint);
     [DllImport("user32.dll")]

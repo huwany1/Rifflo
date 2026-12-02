@@ -14,6 +14,8 @@ namespace Rifflo;
 internal sealed class AppController : IDisposable
 {
     private const int SettingsSaveDelayMilliseconds = 350;
+    private const int InitialBroadcastRetryMilliseconds = 1000;
+    private const int MaximumBroadcastRetryMilliseconds = 8000;
     private readonly App _application;
     private readonly SettingsStore _store;
     private readonly MediaMonitor _media;
@@ -25,12 +27,14 @@ internal sealed class AppController : IDisposable
     private readonly Tray _tray;
     private readonly DispatcherTimer _pauseTail;
     private readonly DispatcherTimer _save;
+    private readonly DispatcherTimer _broadcastRetry;
     private readonly DispatcherTimer? _diagnosticTimer;
     private readonly DiagnosticWriter? _diagnostics = DiagnosticWriter.FromEnvironment();
     private readonly PlaybackEventTrace? _eventTrace = PlaybackEventTrace.FromEnvironment();
     private AppSettings _settings;
     private SettingsWindow? _settingsWindow;
     private BroadcastWindow? _broadcast;
+    private int _nextBroadcastRetryMilliseconds = InitialBroadcastRetryMilliseconds;
     private ObsBrowserSource? _obs;
     private string? _obsFailure;
     private int _obsDemandUpdatePending;
@@ -77,6 +81,7 @@ internal sealed class AppController : IDisposable
         _preview = new OverlayWindow(preview: true, _frames, traceFrames);
         _pauseTail = MakeTimer((int)OverlayPlayback.PauseDuration.TotalMilliseconds, CheckPauseTail);
         _save = MakeTimer(SettingsSaveDelayMilliseconds, SaveSettings);
+        _broadcastRetry = MakeTimer(InitialBroadcastRetryMilliseconds, RetryBroadcastOutput);
         _tray = new Tray(trayName, ShowSettings, TogglePositionLock, ToggleBroadcastCapture, ToggleVisibility, SetAnimationFrameRate, Quit);
         UpdateTray();
 
@@ -168,12 +173,22 @@ internal sealed class AppController : IDisposable
         if (_disposed || _confirmingQuit)
             return;
 
-        SaveSettings();
-        if (_needsSave && !ConfirmUnsavedSettingsExit())
-            return;
+        // A second launch must wait until saving and any exit confirmation finish.
+        _application.SignalInstanceExit();
+        try
+        {
+            SaveSettings();
+            if (_needsSave && !ConfirmUnsavedSettingsExit())
+                return;
 
-        if (!StopInteraction())
-            return;
+            if (!StopInteraction())
+                return;
+        }
+        finally
+        {
+            if (!_disposed)
+                _application.CancelInstanceExit();
+        }
 
         _real.SetShown(false);
         _preview.SetShown(false);
@@ -230,7 +245,6 @@ internal sealed class AppController : IDisposable
     {
         if (_disposed)
             return false;
-        _application.SignalInstanceExit();
         _disposed = true;
         _eventTrace?.Write(new { Kind = "AppStopping", StopwatchTimestamp = Stopwatch.GetTimestamp() });
         SetSpectrumFramesRunning(false);
@@ -770,23 +784,54 @@ internal sealed class AppController : IDisposable
         if (_broadcast is null)
         {
             _broadcast = new BroadcastWindow(_frames);
+            _broadcast.NativePresentationFailed += BroadcastNativePresentationFailed;
             _broadcast.ApplySettings(_settings);
             UpdateBroadcastPlayback();
             DrawBroadcastSpectrum(Stopwatch.GetTimestamp());
         }
 
         _broadcast.SetBrowserFrameConsumer(publish);
+        if (nativeEnabled && _broadcastRetry.IsEnabled)
+            return;
+
         _broadcast.SetShown(nativeEnabled);
+        if (!nativeEnabled || _broadcast.Handle != 0)
+            ResetBroadcastRetry();
+    }
+
+    private void BroadcastNativePresentationFailed(Win32Exception error)
+    {
+        Debug.WriteLine(error);
+        if (_disposed || !_settings.BroadcastCaptureEnabled || _broadcastRetry.IsEnabled)
+            return;
+
+        _broadcastRetry.Interval = TimeSpan.FromMilliseconds(_nextBroadcastRetryMilliseconds);
+        _nextBroadcastRetryMilliseconds = Math.Min(_nextBroadcastRetryMilliseconds * 2, MaximumBroadcastRetryMilliseconds);
+        _broadcastRetry.Start();
+    }
+
+    private void RetryBroadcastOutput()
+    {
+        _broadcastRetry.Stop();
+        UpdateBroadcastOutputs();
+    }
+
+    private void ResetBroadcastRetry()
+    {
+        _broadcastRetry.Stop();
+        _nextBroadcastRetryMilliseconds = InitialBroadcastRetryMilliseconds;
     }
 
     private void CloseBroadcastWindow()
     {
+        ResetBroadcastRetry();
         if (_broadcast is not { } broadcast)
             return;
 
         SetBroadcastFadeFramesRunning(false);
         _broadcast = null;
         _broadcastSpectrum.SetPlayback(BroadcastPlayback.Waiting, Stopwatch.GetTimestamp());
+        broadcast.NativePresentationFailed -= BroadcastNativePresentationFailed;
         broadcast.Dispose();
     }
 

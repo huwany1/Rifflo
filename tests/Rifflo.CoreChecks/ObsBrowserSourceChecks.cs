@@ -26,7 +26,8 @@ internal static class ObsBrowserSourceChecks
         var worker = await http.GetStringAsync(new Uri(address, "offline.js"), cancellation);
         Require(worker.Contains("rifflo-obs-shell"), "Offline worker ships with the browser page.");
         using var readiness = await http.GetAsync(new Uri(address, "ready"), cancellation);
-        Require(readiness.StatusCode == HttpStatusCode.NoContent && readiness.Headers.GetValues("X-Rifflo-Obs-Ready").Single() == "1",
+        Require(readiness.StatusCode == HttpStatusCode.NoContent && readiness.Headers.GetValues("X-Rifflo-Obs-Ready").Single() == "1"
+            && readiness.Headers.GetValues("X-Rifflo-Obs-Frame-Available").Single() == "1",
             "The presenter can check service availability without a WebSocket handshake.");
         Require(!source.HasSubscribers, "Reading the page does not request WPF frames.");
         var triedForeignOrigin = false;
@@ -101,8 +102,9 @@ internal static class ObsBrowserSourceChecks
                 "The offline worker remains available when all frame slots are occupied.");
             using var busyReadiness = await http.GetAsync(new Uri(address, "ready"), cancellation);
             Require(busyReadiness.StatusCode == HttpStatusCode.NoContent &&
-                busyReadiness.Headers.GetValues("X-Rifflo-Obs-Ready").Single() == "1",
-                "The OBS readiness check remains available when all frame slots are occupied.");
+                busyReadiness.Headers.GetValues("X-Rifflo-Obs-Ready").Single() == "1" &&
+                busyReadiness.Headers.GetValues("X-Rifflo-Obs-Frame-Available").Single() == "0",
+                "The OBS readiness check reports that all frame slots are occupied.");
         }
         finally
         {
@@ -158,6 +160,10 @@ internal static class ObsBrowserSourceChecks
             await clients[^1].CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, cancellation);
             await Task.Delay(160, cancellation);
 
+            using var http = new HttpClient(new HttpClientHandler { UseProxy = false });
+            using var readiness = await http.GetAsync(new Uri(address, "ready"), cancellation);
+            Require(readiness.Headers.GetValues("X-Rifflo-Obs-Frame-Available").Single() == "1",
+                "The OBS readiness check reports the newly freed frame slot.");
             using var replacement = await ConnectAsync(address, cancellation);
             await CheckFrameAsync(replacement, expected: 37, cancellation);
         }

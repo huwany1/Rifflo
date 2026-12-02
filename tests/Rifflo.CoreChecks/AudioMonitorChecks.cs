@@ -377,6 +377,8 @@ internal static class AudioMonitorChecks
 
     public static async Task CancellationAndLatePackets()
     {
+        await CanceledSourceFailureDoesNotFaultDisposal();
+
         var stale = new FakeRecorder(First);
         var held = new TaskCompletionSource<IAudioRecorder?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var fixture = new Fixture
@@ -417,6 +419,30 @@ internal static class AudioMonitorChecks
         Check(monitor.CaptureStatus.State == AudioCaptureState.Idle && !monitor.CaptureStatus.Recording &&
             monitor.PacketCount == packets && monitor.FftCount == ffts && monitor.MatchAttemptCount == attempts &&
             bands.All(level => level == 0), "Stopping rejects late packets and suppresses retry, FFTs, and visible bands.");
+    }
+
+    private static async Task CanceledSourceFailureDoesNotFaultDisposal()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        await using var monitor = new AudioMonitor(_ =>
+        {
+            entered.TrySetResult();
+            release.Wait(TimeSpan.FromSeconds(5));
+            throw new InvalidOperationException("Injected source failure after stopping.");
+        }, (_, _) => Task.FromResult<IAudioRecorder?>(null), Timing);
+        var ready = monitor.SelectAsync("First", CancellationToken.None);
+
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            monitor.Stop();
+            Check(ready.IsCanceled && monitor.CaptureStatus.State == AudioCaptureState.Idle,
+                "An in-flight source initialization can be canceled before it fails.");
+        }
+        finally { release.Set(); }
+
+        // DisposeAsync also joins the canceled worker and must not replay its source failure.
     }
 
     public static async Task OwnershipDiagnostics()

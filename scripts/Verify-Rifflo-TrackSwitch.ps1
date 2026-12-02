@@ -80,7 +80,7 @@ function Measure-Time([long]$Start, $Event) {
 function Read-Media([string]$Action) {
     $arguments = @('--media', $source)
     if ($Action) { $arguments += $Action.Split(' ') }
-    $result = & $script:fixture @arguments | ConvertFrom-Json
+    $result = Invoke-PlaybackFixtureExecutable @arguments | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw "GSMTC $source $Action failed ($LASTEXITCODE)." }
     $result
 }
@@ -306,8 +306,7 @@ try {
     @{ preferredSource = $source; animationFrameRate = $FrameRate } | ConvertTo-Json |
         Set-Content -LiteralPath $script:settingsPath -Encoding utf8
     $release = Start-Release
-    $watcher = Start-Process -FilePath $script:fixture -ArgumentList @('--watch-visibility', $release.Id, "`"$windowsPath`"") `
-        -WindowStyle Hidden -PassThru
+    $watcher = Start-PlaybackFixtureExecutable @('--watch-visibility', $release.Id, "`"$windowsPath`"")
     Wait-Observation 'native window event watcher' {
         if ($watcher.HasExited) { throw "Native window event watcher exited with code $($watcher.ExitCode)." }
         Read-Lines $windowsPath | Where-Object { $_['watchingPid'] -eq $release.Id } | Select-Object -First 1
@@ -327,7 +326,7 @@ try {
         stopwatchFrequency = [Diagnostics.Stopwatch]::Frequency
     }
     if ($Mode -eq 'Fixture') {
-        & $script:fixture --generate-track-switch $script:tempDir
+        Invoke-PlaybackFixtureExecutable --generate-track-switch $script:tempDir
         if ($LASTEXITCODE -ne 0) { throw 'Fixture waveform generation failed.' }
         $player = Start-PlaybackFixture 'Switch'
         Set-Playback $player 'Switch 200 Hz' 'switch-low.wav'

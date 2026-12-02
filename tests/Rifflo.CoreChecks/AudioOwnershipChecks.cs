@@ -19,7 +19,8 @@ internal static class AudioOwnershipChecks
             new(4, "PausedSource", PlayState.Paused), new(5, "StoppedSource", PlayState.Stopped), new(6, "", PlayState.Playing)
         ];
         var competition = MediaSelection.FindAudioCompetition(selected, candidates);
-        Require(competition.Equals(AudioCompetition.FromSources(["unknownsource", "msedge", "MSEDGE"])),
+        Require(competition.Equals(AudioCompetition.FromSources(["unknownsource", "msedge", "MSEDGE", " "])) &&
+            competition.HasUnidentifiedSource,
             "Playing and unknown identities participate, independently of enumeration order and case.");
         Require(MediaSelection.CanIdentifyAudio(selected, candidates), "Distinct media identities leave ownership to process matching.");
         Require(!MediaSelection.CanIdentifyAudio(selected, [.. candidates, new(7, AppWindow, PlayState.None)]),
@@ -27,6 +28,39 @@ internal static class AudioOwnershipChecks
         var one = new TrackState(AppWindow, "Title", "", PlayState.Playing) { AudioCompetition = competition };
         var two = one with { AudioCompetition = MediaSelection.FindAudioCompetition(selected, candidates.Reverse()) };
         Require(one == two, "Repeating the same competitor set does not look like a new media selection.");
+        CheckUnidentifiedEdgeCompetition();
+    }
+
+    private static void CheckUnidentifiedEdgeCompetition()
+    {
+        const string otherPlayer = "Other.Player";
+        var independent = new ProcessIdentity(20, 0, 200, @"C:\Apps\Other.exe", "", otherPlayer, []);
+        var audio = new ActiveAudioSession[] { new(11, false), new(20, false) };
+        var unidentified = new MediaCandidate(2, "", PlayState.Playing);
+
+        foreach (string source in new[] { OrdinaryTab, AppWindow, "Edge.Player.Alias" })
+        {
+            var selected = new MediaCandidate(1, source, PlayState.Playing);
+            var root = Process(10, 0, 100, [source]);
+            var child = Process(11, 10, 110);
+            var processes = new Dictionary<uint, ProcessIdentity> { [10] = root, [11] = child, [20] = independent };
+
+            AudioMatch Match(MediaCandidate selection, MediaCandidate competing)
+            {
+                var competition = MediaSelection.FindAudioCompetition(selection, [selection, competing]);
+                return AudioSourceMatcher.Match(selection.Source, processes, audio, competitors: competition.Sources,
+                    hasUnidentifiedCompetitor: competition.HasUnidentifiedSource);
+            }
+
+            Require(Match(selected, unidentified) is { State: MatchState.Ambiguous, Reason: MatchReason.ConflictingIdentity },
+                "Active media without an app ID must not be attributed to the selected Edge tree or its alias.");
+            Require(Match(selected, unidentified with { State = PlayState.Paused }).State == MatchState.Matched,
+                "An unidentified paused session does not compete for audio.");
+            Require(Match(selected, unidentified with { Source = otherPlayer }).State == MatchState.Matched,
+                "Recovering the independent competitor's app ID restores Edge capture.");
+            Require(Match(new MediaCandidate(1, otherPlayer, PlayState.Playing), unidentified).Process == independent,
+                "An unidentified session does not block a verified non-Edge audio tree.");
+        }
     }
 
     public static void PrivateEdgeSourceRequiresCompleteRead()
@@ -58,6 +92,12 @@ internal static class AudioOwnershipChecks
 
         Require(AudioSourceMatcher.Match(AppWindow, processes, sessions, Resolve).State == MatchState.Matched && lookups == 0,
             "A single registered media session still captures its confirmed Edge process tree.");
+        Require(AudioSourceMatcher.Match(AppWindow, processes, [.. sessions, new(11, null)], Resolve) is
+            { State: MatchState.Ambiguous, Reason: MatchReason.VolumeUnavailable },
+            "An unreadable active session still prevents the verified tree from being captured.");
+        Require(AudioSourceMatcher.Match(AppWindow, processes, [.. sessions, new(11, null), new(11, true)], Resolve) is
+            { State: MatchState.Muted, Reason: MatchReason.MutedSession },
+            "An explicitly muted session still gives a definite mute result alongside an unreadable session.");
         Require(AudioSourceMatcher.Match(AppWindow, processes, sessions, Resolve, competitors: [OtherAppWindow]) is
             { State: MatchState.Ambiguous, Reason: MatchReason.ConflictingIdentity } && lookups == 0,
             "A competing app identity on a sibling of the shared renderer disqualifies capture.");
@@ -87,6 +127,14 @@ internal static class AudioOwnershipChecks
         Require(selected is { State: MatchState.Matched, Process.Id: 10 } &&
             competing is { State: MatchState.Matched, Process.Id: 20 } && lookups == beforeDisjoint,
             "Specific app identities and disjoint trees permit both sources to use the same installed executable.");
+        Require(AudioSourceMatcher.Match(AppWindow, processes, [.. sessions, new(21, null)], Resolve) is
+            { State: MatchState.Matched, Process.Id: 10 },
+            "An unreadable session in a separate process tree does not block a verified source.");
+
+        var shellProcesses = new Dictionary<uint, ProcessIdentity> { [11] = renderer with { ParentId = 0 } };
+        Require(AudioSourceMatcher.Match("UnknownEdgeShellAlias", shellProcesses, [.. sessions, new(11, null)], Resolve) is
+            { State: MatchState.Ambiguous, Basis: MatchBasis.ShellRegistration, Reason: MatchReason.VolumeUnavailable },
+            "A Shell-registered capture must also have a known mute state for every included active session.");
 
         processes[12] = otherWindowInTree with { CreatedAt = 0 };
         Require(AudioSourceMatcher.Match(AppWindow, processes, disjointSessions, Resolve, competitors: [OtherAppWindow]).State == MatchState.Ambiguous,

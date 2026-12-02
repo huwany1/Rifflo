@@ -221,6 +221,15 @@ internal static class PlaybackTransitionChecks
             "the residual bands shrink during the resume fade without samples");
         Require(!spectrum.Update(silence, enabled: true, At(3450)) && spectrum.Bands.SequenceEqual(silence),
             "the resumed spectrum reaches the baseline and stops requesting fade frames");
+
+        spectrum.Update(signal, enabled: true, At(3500));
+        spectrum.SetPlayback(BroadcastPlayback.Paused, At(3550));
+        var moreBars = new float[4];
+        Require(spectrum.Update(moreBars, enabled: true, At(3750)) &&
+            spectrum.Bands.SequenceEqual([0.4f, 0.4f, 0.2f, 0.2f]),
+            "changing the number of broadcast bars keeps the rest of a running pause fade");
+        Require(!spectrum.Update(moreBars, enabled: true, At(3950)) && spectrum.Bands.SequenceEqual(moreBars),
+            "resizing does not extend the fade past its original deadline");
     }
 
     private static TrackState Track(PlayState state, string title) => new("kugou", title, "", state) { SessionId = 1 };

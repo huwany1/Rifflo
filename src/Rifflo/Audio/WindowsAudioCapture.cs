@@ -55,7 +55,7 @@ internal sealed class WindowsAudioSource(Action<AudioSourceChange> changed) : IA
             browserOwner.Revoke();
 
         var match = AudioSourceMatcher.Match(source, processes, active, LookupExecutableTargets, kuGouTrust.IsTrusted,
-            competition.Sources, ownershipProbe, browserOwner);
+            competition.Sources, ownershipProbe, browserOwner, hasUnidentifiedCompetitor: competition.HasUnidentifiedSource);
         var ownership = ownershipProbe?.Describe(source, processes, active, startedAt, Stopwatch.GetTimestamp());
         if (ownership is not null && browserOwner is not null)
             ownership = ownership with

@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -20,6 +21,7 @@ internal sealed class BroadcastWindow : IDisposable
     private static readonly Size CanvasSize = new(Width, Height);
     private readonly OverlaySurface _surface;
     private readonly Border _canvas;
+    private readonly Func<BroadcastNativeWindow> _createNativeWindow;
     private readonly RenderTargetBitmap _frame = new(Width, Height, 96, 96, PixelFormats.Pbgra32);
     private (BroadcastPlayback State, string Title, string Artist, string Source, long Revision) _caption;
     private BroadcastNativeWindow? _window;
@@ -31,8 +33,11 @@ internal sealed class BroadcastWindow : IDisposable
     private AppSettings? _appearance;
     private bool _disposed;
 
-    public BroadcastWindow(OverlayFrameClock frames)
+    public BroadcastWindow(OverlayFrameClock frames) : this(frames, static () => new BroadcastNativeWindow()) { }
+
+    internal BroadcastWindow(OverlayFrameClock frames, Func<BroadcastNativeWindow> createNativeWindow)
     {
+        _createNativeWindow = createNativeWindow;
         _surface = new OverlaySurface(frames)
         {
             HorizontalAlignment = HorizontalAlignment.Left,
@@ -46,6 +51,7 @@ internal sealed class BroadcastWindow : IDisposable
     }
 
     public nint Handle => _window?.Handle ?? 0;
+    public event Action<Win32Exception>? NativePresentationFailed;
 
     public void ApplySettings(AppSettings settings)
     {
@@ -102,21 +108,33 @@ internal sealed class BroadcastWindow : IDisposable
         if ((_window is not null) == shown)
             return;
 
-        var wasActive = IsActive;
-        if (shown)
+        if (!shown)
         {
-            _window = new BroadcastNativeWindow();
-            UpdateCaptionActivity(wasActive);
-            _render?.Abort();
-            Render();
-            _window.Show();
+            CloseNativeWindow();
+            return;
         }
-        else
+
+        var wasActive = IsActive;
+        try
         {
-            _window!.Dispose();
-            _window = null;
-            _keyPixels = null;
-            UpdateCaptionActivity(wasActive);
+            _window = _createNativeWindow();
+        }
+        catch (Win32Exception error)
+        {
+            ReportNativeFailure(error);
+            return;
+        }
+
+        UpdateCaptionActivity(wasActive);
+        _render?.Abort();
+        Render();
+        try
+        {
+            _window?.Show();
+        }
+        catch (Win32Exception error)
+        {
+            ReportNativeFailure(error);
         }
     }
 
@@ -149,6 +167,21 @@ internal sealed class BroadcastWindow : IDisposable
     }
 
     private bool IsActive => _window is not null || _browserFrameConsumer is not null;
+
+    private void CloseNativeWindow()
+    {
+        var wasActive = IsActive;
+        _window?.Dispose();
+        _window = null;
+        _keyPixels = null;
+        UpdateCaptionActivity(wasActive);
+    }
+
+    private void ReportNativeFailure(Win32Exception error)
+    {
+        CloseNativeWindow();
+        NativePresentationFailed?.Invoke(error);
+    }
 
     private void UpdateCaptionActivity(bool wasActive)
     {
@@ -210,7 +243,14 @@ internal sealed class BroadcastWindow : IDisposable
         {
             _frame.CopyPixels(Int32Rect.Empty, native.Pixels, Stride * Height, Stride);
         }
-        native.Present(transparent: nativeMatte is null);
+        try
+        {
+            native.Present(transparent: nativeMatte is null);
+        }
+        catch (Win32Exception error)
+        {
+            ReportNativeFailure(error);
+        }
     }
 
     private void RenderSurface(double opacity)

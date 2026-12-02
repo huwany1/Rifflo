@@ -240,14 +240,14 @@ function Invoke-SpectrumVerification {
     ) @{ elapsedMs = $silenceSamples[-1].unixTimeMs - $silence.unixTimeMs; packets = $silenceSamples.packetCount; heights = $silenceSamples[-1].renderedBarHeights; captureAttempts = @($lead.captureAttemptCount, $tail.captureAttemptCount) }
 
     try {
-        $muteProbe = (& $script:fixture --mute-fixture-session $player.process.Id true | ConvertFrom-Json)
+        $muteProbe = (Invoke-PlaybackFixtureExecutable --mute-fixture-session $player.process.Id true | ConvertFrom-Json)
         if ($LASTEXITCODE -ne 0 -or $muteProbe.changed -lt 1) { throw 'Could not verify native mixer mute on the active fixture audio session.' }
         $muted = Wait-Diagnostics 'native mixer mute remains quiet' {
             param($s) $s.spectrumMode -eq 'Muted' -and (Get-BandEvidence $s).peak -lt 0.04
         }
         $mutedStatus = Read-SpectrumSettingStatus $settings '播放器已静音'
     } finally {
-        $unmutedProbe = (& $script:fixture --mute-fixture-session $player.process.Id false | ConvertFrom-Json)
+        $unmutedProbe = (Invoke-PlaybackFixtureExecutable --mute-fixture-session $player.process.Id false | ConvertFrom-Json)
     }
     $unmuted = Wait-Diagnostics 'native mixer unmute resumes live capture' { param($s) $s.spectrumMode -eq 'Live' -and $s.captureRunning } 16
     $unmutedStatus = Read-SpectrumSettingStatus $settings '正在显示实时频谱'

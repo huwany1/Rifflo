@@ -56,7 +56,7 @@ function Get-LiveDiagnostics {
 }
 
 function Read-RealSessions {
-    $all = & $script:fixture --sessions | ConvertFrom-Json
+    $all = Invoke-PlaybackFixtureExecutable --sessions | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'Windows GSMTC probe failed.' }
     @($all.sessions | Where-Object { $_.sourceAppUserModelId -eq 'kugou' -or $_.title -eq $edgeTitle })
 }
@@ -69,7 +69,7 @@ function Get-KuGouMain {
 }
 
 function Get-Integrity([int]$ProcessId) {
-    $token = & $script:fixture --integrity $ProcessId | ConvertFrom-Json
+    $token = Invoke-PlaybackFixtureExecutable --integrity $ProcessId | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw "Cannot read token of PID $ProcessId." }
     $token
 }
@@ -90,7 +90,7 @@ function Wait-RealTrack([scriptblock]$Condition) {
 }
 
 function Set-KuGouTransport([string]$Command) {
-    $reply = & $script:fixture --media kugou $Command | ConvertFrom-Json
+    $reply = Invoke-PlaybackFixtureExecutable --media kugou $Command | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or !$reply.acknowledged) { throw "KuGou declined the GSMTC command $Command." }
 }
 
@@ -213,9 +213,9 @@ function Save-SongPicture([object]$Sample) {
     $width = [Math]::Min(400, $bounds.Right - $bounds.Left + 16)
     $height = $bounds.Bottom - $bounds.Top + 16
     $hitLog = Join-Path $trial.tempDirectory 'surface-clicks.txt'
-    $background = Register-TestProcess (Start-Process -FilePath $script:fixture -ArgumentList @(
+    $background = Register-TestProcess (Start-PlaybackFixtureExecutable @(
         '--surface', $left, $top, $width, $height, 'dark', "`"$hitLog`""
-    ) -WindowStyle Hidden -PassThru)
+    ))
     Wait-Observation 'dark crop background' { Find-RiffloWindow $background 'Rifflo verification click surface' } { $true } 8 | Out-Null
     Start-Sleep -Milliseconds 450
     $observed = Get-LiveDiagnostics
@@ -438,7 +438,7 @@ try {
         }
         $temp = Join-Path ([IO.Path]::GetTempPath()) ('RiffloKuGou-' + [Guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $temp | Out-Null
-        & $script:fixture --generate-kugou $temp
+        Invoke-PlaybackFixtureExecutable --generate-kugou $temp
         if ($LASTEXITCODE -ne 0) { throw 'Tone generation failed.' }
         $script:settingsPath = Join-Path $temp 'settings.json'
         $script:diagPath = Join-Path $temp 'diagnostics.json'

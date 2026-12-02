@@ -1,5 +1,7 @@
+using System.ComponentModel;
 using System.IO;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -86,6 +88,7 @@ internal static class ObsRenderingChecks
         Require(ReferenceEquals(paused, latest) && !clock.IsRunning, "A held frame must not start a rendering loop.");
 
         CheckAppearanceAndPlayback();
+        CheckNativePresentationRecovery();
 
         Console.WriteLine($"OBS WPF checks passed. Opaque text/bar alpha {opaque[textCore + 3]}/{opaque[barCore + 3]}. " +
             $"Edge alpha {opaque[textEdge + 3]}/{opaque[barEdge + 3]}. " +
@@ -99,6 +102,53 @@ internal static class ObsRenderingChecks
             FlushRender();
             return latest ?? throw new InvalidOperationException("The current OBS frame was not published.");
         }
+    }
+
+    private static void CheckNativePresentationRecovery()
+    {
+        using var clock = new OverlayFrameClock();
+        var failCreation = true;
+        using var output = new BroadcastWindow(clock, () =>
+        {
+            if (failCreation)
+            {
+                failCreation = false;
+                throw new Win32Exception("Native broadcast creation failed in the test.");
+            }
+
+            return new BroadcastNativeWindow();
+        });
+
+        var failures = 0;
+        byte[]? latest = null;
+        output.SetBrowserFrameConsumer(frame => latest = frame.ToArray());
+        output.NativePresentationFailed += _ =>
+        {
+            Require(output.Handle == 0, "The failed native output must be released before reporting the error.");
+            failures++;
+        };
+
+        output.SetShown(true);
+        FlushRender();
+        Require(failures == 1 && output.Handle == 0 && latest is not null,
+            "Native creation failure must leave the browser's initial frame available and allow retry.");
+
+        foreach (var background in new[] { BroadcastBackground.Transparent, BroadcastBackground.Green })
+        {
+            var previousFailures = failures;
+            output.ApplySettings(AppSettings.Defaults with { BroadcastBackground = background });
+            output.SetShown(true);
+            var previousFrame = latest;
+            Require(output.Handle != 0 && DestroyWindow(output.Handle), "Only the test's native broadcast window is lost.");
+            output.SetPlayback(BroadcastPlayback.Playing, $"Playing after {background} window loss");
+            FlushRender();
+            Require(failures == previousFailures + 1 && output.Handle == 0 && latest is not null &&
+                !latest.AsSpan().SequenceEqual(previousFrame),
+                $"A lost {background} HWND must leave the current browser frame available and allow retry.");
+        }
+
+        output.SetShown(true);
+        Require(failures == 3 && output.Handle != 0, "Native output returns after the next successful retry.");
     }
 
     private static void CheckAppearanceAndPlayback()
@@ -227,6 +277,10 @@ internal static class ObsRenderingChecks
         }
         return (left, top, count);
     }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DestroyWindow(nint window);
 
     internal static void ServeFixture(int port, string directory, bool white, double opacity, int? frameRate)
     {

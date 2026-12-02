@@ -41,7 +41,7 @@ if ($Mode -eq 'Broadcast' -and !(Test-VerificationShellElevated)) {
 if (!$EvidenceDirectory) { $EvidenceDirectory = Join-Path $repo ("artifacts\verification\" + $Mode.ToLowerInvariant()) }
 $EvidenceDirectory = [IO.Path]::GetFullPath($EvidenceDirectory)
 New-Item -ItemType Directory -Path $EvidenceDirectory -Force | Out-Null
-Remove-Item -LiteralPath (Join-Path $EvidenceDirectory 'error.json') -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $EvidenceDirectory 'error.json'), (Join-Path $EvidenceDirectory 'environment-limit.json') -ErrorAction SilentlyContinue
 $script:ownedProcesses = [System.Collections.Generic.List[Diagnostics.Process]]::new()
 $script:assertions = [System.Collections.Generic.List[object]]::new()
 $script:tempDir = Join-Path ([IO.Path]::GetTempPath()) ('RiffloVerification-' + [Guid]::NewGuid().ToString('N'))
@@ -149,7 +149,7 @@ function Invoke-Edge {
             if ($process.ParentProcessId -in $treeIds -and $process.ProcessId -notin $treeIds) { $treeIds.Add($process.ProcessId) }
         }
     } while ($treeIds.Count -ne $count)
-    $window = (& $script:fixture --window-aumid $browser.Id | ConvertFrom-Json)
+    $window = (Invoke-PlaybackFixtureExecutable --window-aumid $browser.Id | ConvertFrom-Json)
     $audio = Get-ControlledAudio -ProcessIds $treeIds.ToArray()
     $script:rifflo = Start-Rifflo
     $observed = Wait-Diagnostics 'Edge automated metadata selection' { param($s) $s.title -eq 'Rifflo Edge 200 Hz' -and $s.visible }
@@ -183,7 +183,10 @@ function Invoke-Edge {
         }
         Add-Assertion 'simultaneously registered same-source Edge pages trigger automatic preset' (!$ambiguous.captureRunning -and $ambiguous.spectrumVisible) $ambiguous
     } else {
-        Write-Host 'OBSERVED Edge did not register both playing pages with the same Windows media identity during this run.'
+        $reason = 'Edge did not register both playing pages with the same Windows media identity during this run.'
+        Save-Evidence 'environment-limit.json' @{ sameSourcePlayingReported = $false; reason = $reason }
+        Write-Warning "UNVERIFIED: $reason"
+        $script:exitCode = 2
     }
 }
 
@@ -200,8 +203,8 @@ function Invoke-Fixtures {
         Get-ControlledAudio -ProcessIds @($player.process.Id, $other.process.Id)
         Start-Sleep -Milliseconds 800
     })
-    $windowId1 = (& $script:fixture --window-aumid $player.process.Id | ConvertFrom-Json)
-    $windowId2 = (& $script:fixture --window-aumid $other.process.Id | ConvertFrom-Json)
+    $windowId1 = (Invoke-PlaybackFixtureExecutable --window-aumid $player.process.Id | ConvertFrom-Json)
+    $windowId2 = (Invoke-PlaybackFixtureExecutable --window-aumid $other.process.Id | ConvertFrom-Json)
     Save-Evidence 'fixture.json' ([pscustomobject]@{ sessions = $sm; samples = $observations; target = $windowId1; interference = $windowId2 })
     Add-Assertion 'distinct GSMTC and window identities associate with distinct PIDs' ($player.process.Id -ne $other.process.Id -and $windowId1.aumid -eq $player.aumid -and $windowId2.aumid -eq $other.aumid) @($windowId1, $windowId2)
     $peaks = $observations.sessions | Where-Object pid -EQ $other.process.Id | Select-Object -ExpandProperty peak
@@ -373,7 +376,7 @@ function Start-ClickSurface([object]$Overlay, [string]$Shade, [string]$ClickLog)
     $y = $b.Top - 24
     $width = $b.Right - $x + 24
     $height = $b.Bottom - $y + 20
-    Register-TestProcess (Start-Process -FilePath $script:fixture -ArgumentList @('--surface', $x, $y, $width, $height, $Shade, "`"$ClickLog`"") -WindowStyle Hidden -PassThru)
+    Register-TestProcess (Start-PlaybackFixtureExecutable @('--surface', $x, $y, $width, $height, $Shade, "`"$ClickLog`""))
 }
 
 function Read-OverlayPixels([string]$File, [int]$ScreenLeft) {
@@ -524,7 +527,7 @@ function Test-SettingsSaveRecovery([object]$Settings) {
     } { param($s) $s.textWidth -eq $original } 5 | Out-Null
 }
 
-function Start-RiffloAfterInstanceHandoff {
+function Get-IsolatedInstanceName {
     $placementProject = Join-Path $repo 'tests\Rifflo.PlacementChecks\Rifflo.PlacementChecks.csproj'
     $placementBuild = Join-Path $script:tempDir 'placement-build'
     $name = & $localDotnet run --project $placementProject -c Release --artifacts-path $placementBuild --no-launch-profile --verbosity quiet -- --instance-name $script:settingsPath |
@@ -532,6 +535,10 @@ function Start-RiffloAfterInstanceHandoff {
     if ($LASTEXITCODE -ne 0 -or $name -notmatch '^Local\\Rifflo\.[0-9A-Fa-f]+\.[0-9A-F]{64}$') {
         throw 'Resolving the isolated verification profile mutex failed.'
     }
+    $name
+}
+
+function Start-RiffloAfterInstanceHandoff([string]$Name) {
     $directPath = $script:settingsPath
     $junction = Join-Path $script:tempDir 'profile-alias'
     $null = New-Item -ItemType Junction -Path $junction -Target (Split-Path $directPath -Parent)
@@ -564,6 +571,47 @@ function Start-RiffloAfterInstanceHandoff {
     $replacement
 }
 
+function Test-InstanceHandoffAfterCancelledQuit([object]$Settings, [string]$Name) {
+    $width = Get-SettingControl $Settings 'TextWidth'
+    $original = $width.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).Current.Value
+    $changed = if ($original -eq 290) { 280 } else { 290 }
+    $reader = [IO.File]::Open($script:settingsPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $exiting = [Threading.EventWaitHandle]::OpenExisting("$Name.Exiting")
+    try {
+        Set-SettingNumber $Settings 'TextWidth' $changed
+        $Settings.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+        Wait-Diagnostics 'settings close before the new activation request' {
+            param($s) $s.processId -eq $script:rifflo.Id -and !$s.settingsVisible
+        } | Out-Null
+        Invoke-RiffloTray '退出'
+        $dialog = Wait-Observation 'confirmation for quitting with unsaved settings' {
+            [RiffloVerificationNative]::Windows($script:rifflo.Id) | Where-Object { $_.Visible -and $_.ClassName -eq '#32770' } | Select-Object -First 1
+        } { $true } 5
+        $signalled = $exiting.WaitOne(0)
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$dialog.Hwnd)
+        $cancel = Find-UiaExact $root '2' 'AutomationId'
+        if ($null -eq $cancel) { throw 'The quit confirmation cancel button is missing.' }
+        $activation = Start-Rifflo
+        $waiting = !$activation.WaitForExit(700)
+        Invoke-Uia $cancel
+        if (!$activation.WaitForExit(5000)) { throw 'The second launch is still waiting after cancelling quit.' }
+        $active = Wait-Diagnostics 'cancelling quit lets the second launch reopen existing settings' {
+            param($s) $s.processId -eq $script:rifflo.Id -and $s.settingsVisible
+        }
+        Add-Assertion 'a second launch waits for a pending quit, then activates the original instance if quit is cancelled' (
+            $signalled -and $waiting -and !$exiting.WaitOne(0) -and $activation.ExitCode -eq 0 -and !$script:rifflo.HasExited
+        ) @{ signalled = $signalled; waiting = $waiting; active = $active.processId; secondary = $activation.Id }
+    } finally {
+        $reader.Dispose()
+        $exiting.Dispose()
+    }
+
+    Set-SettingNumber (Get-ProductWindowRoot) 'TextWidth' $original
+    Wait-Observation 'quit cancellation test restores the original setting' {
+        Read-JsonSnapshot $script:settingsPath
+    } { param($s) $s.textWidth -eq $original } 5 | Out-Null
+}
+
 function Test-SessionEndWhilePlaying {
     if (!$script:ownedProcesses.Contains($script:rifflo) -or $script:rifflo.HasExited) {
         throw 'The playback instance is not an active process owned by this test.'
@@ -588,7 +636,8 @@ function Test-SessionEndWhilePlaying {
 }
 
 function Invoke-DesktopVerification {
-    $script:rifflo = Start-RiffloAfterInstanceHandoff
+    $name = Get-IsolatedInstanceName
+    $script:rifflo = Start-RiffloAfterInstanceHandoff $name
     $idle = Wait-Diagnostics 'without actively playing media' { param($s) !$s.visible -and !$s.preview -and !$s.capturing }
     Add-Assertion 'idle launch uses tray without overlay or preview' ($null -eq (Find-RiffloWindow $script:rifflo 'Rifflo 设置')) $idle
     $secondary = Start-Rifflo
@@ -602,6 +651,8 @@ function Invoke-DesktopVerification {
     Save-ScreenCrop 'settings.png' $b.Left $b.Top ($b.Right - $b.Left) ($b.Bottom - $b.Top)
     Test-ScaledSettings $settings
     Test-SettingsSaveRecovery $settings
+    Test-InstanceHandoffAfterCancelledQuit $settings $name
+    $settings = Get-ProductWindowRoot
     Test-IdlePreviewPlacement $settings
     $windowPattern = $settings.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
     $windowPattern.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Minimized)
@@ -632,10 +683,10 @@ try {
     if (!(Test-Path -LiteralPath $localDotnet)) { $localDotnet = (Get-Command dotnet).Source }
     & $localDotnet build $fixtureProject -c Release --nologo
     if ($LASTEXITCODE -ne 0) { throw 'Building the Windows playback fixture failed.' }
-    & $script:fixture --generate $script:tempDir
+    Invoke-PlaybackFixtureExecutable --generate $script:tempDir
     if ($LASTEXITCODE -ne 0) { throw 'Generating the verification waveforms failed.' }
     if ($Mode -eq 'Broadcast') {
-        & $script:fixture --generate-animation $script:tempDir
+        Invoke-PlaybackFixtureExecutable --generate-animation $script:tempDir
         if ($LASTEXITCODE -ne 0) { throw 'Generating the animated spectrum waveform failed.' }
     }
     if ($Mode -ne 'Fixtures') {

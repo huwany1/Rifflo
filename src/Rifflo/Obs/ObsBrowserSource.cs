@@ -23,7 +23,10 @@ internal sealed class ObsBrowserSource : IDisposable
         + "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
         + "connect-src 'self' ws://127.0.0.1:*; worker-src 'self'; frame-ancestors 'none'\r\n");
     private static readonly byte[] WorkerResponse = LoadResourceResponse("OfflineWorker.js", "text/javascript");
-    private static readonly byte[] ReadyResponse = "HTTP/1.1 204 No Content\r\nX-Rifflo-Obs-Ready: 1\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"u8.ToArray();
+    private const string ReadinessHeaders = "HTTP/1.1 204 No Content\r\nX-Rifflo-Obs-Ready: 1\r\nConnection: close\r\n"
+        + "Cache-Control: no-store\r\nX-Rifflo-Obs-Frame-Available: ";
+    private static readonly byte[] ReadyResponse = Encoding.ASCII.GetBytes(ReadinessHeaders + "1\r\n\r\n");
+    private static readonly byte[] SaturatedReadyResponse = Encoding.ASCII.GetBytes(ReadinessHeaders + "0\r\n\r\n");
     private static readonly byte[] NotFoundResponse = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray();
     private static readonly byte[] BusyResponse = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray();
 
@@ -151,7 +154,8 @@ internal sealed class ObsBrowserSource : IDisposable
                 {
                     "/" => PageResponse,
                     "/offline.js" => WorkerResponse,
-                    "/ready" => ReadyResponse,
+                    "/ready" => Volatile.Read(ref _frameConnectionCount) < MaximumFrameConnections
+                        ? ReadyResponse : SaturatedReadyResponse,
                     _ => null
                 };
                 if (response is not null)

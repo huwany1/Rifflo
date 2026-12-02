@@ -220,13 +220,16 @@ internal sealed class OverlayWindow : Window
 
     private void LimitLayout(WorkArea area, bool reserveDefaultMargin)
     {
-        var horizontalInsets = _surface.Padding.Left + _surface.Padding.Right +
-            _surface.BorderThickness.Left + _surface.BorderThickness.Right;
-        var maxWidth = OverlayLayoutPanel.WorkAreaContentWidth(area, horizontalInsets, reserveDefaultMargin);
-        if (_layout.MaxWidth == maxWidth)
+        var padding = _surface.Padding;
+        var border = _surface.BorderThickness;
+        var insets = new Size(padding.Left + padding.Right + border.Left + border.Right,
+            padding.Top + padding.Bottom + border.Top + border.Bottom);
+        var maximum = OverlayLayoutPanel.WorkAreaContentSize(area, insets, reserveDefaultMargin);
+        if (_layout.MaxWidth == maximum.Width && _layout.MaxHeight == maximum.Height)
             return;
 
-        _layout.MaxWidth = maxWidth;
+        _layout.MaxWidth = maximum.Width;
+        _layout.MaxHeight = maximum.Height;
         if (IsVisible)
             UpdateLayout();
     }

@@ -65,7 +65,7 @@ internal sealed class SpectrumView : FrameworkElement
     private double NaturalWidth => _levels.Length * (BarWidth + Gap) - Gap;
 
     protected override Size MeasureOverride(Size availableSize) =>
-        new(Math.Min(availableSize.Width, NaturalWidth), HeightDip);
+        new(Math.Min(availableSize.Width, NaturalWidth), Math.Min(availableSize.Height, HeightDip));
 
     protected override void OnRender(DrawingContext drawing)
     {

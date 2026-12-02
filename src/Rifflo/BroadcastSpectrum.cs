@@ -34,7 +34,15 @@ internal sealed class BroadcastSpectrum
         if (_bands.Length != levels.Length)
         {
             _bands = new float[levels.Length];
-            _fadeFrom = new float[levels.Length];
+            var resizedFade = new float[levels.Length];
+            for (int band = 0; band < resizedFade.Length && _fadeFrom.Length != 0; band++)
+            {
+                int first = band * _fadeFrom.Length / resizedFade.Length;
+                int end = Math.Max(first + 1, (band + 1) * _fadeFrom.Length / resizedFade.Length);
+                for (int index = first; index < end; index++)
+                    resizedFade[band] = Math.Max(resizedFade[band], _fadeFrom[index]);
+            }
+            _fadeFrom = resizedFade;
         }
 
         if (!enabled || Playback == BroadcastPlayback.Waiting)

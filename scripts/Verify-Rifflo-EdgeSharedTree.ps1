@@ -103,7 +103,7 @@ try {
         & $Sdk build (Join-Path $Repo 'tests\Rifflo.PlaybackFixture\Rifflo.PlaybackFixture.csproj') -c Release --nologo
         if ($LASTEXITCODE) { throw 'Unable to build the existing playback fixture.' }
     }
-    & $script:fixture --generate $script:tempDir
+    Invoke-PlaybackFixtureExecutable --generate $script:tempDir
     if ($LASTEXITCODE) { throw 'Unable to generate the existing 200 Hz and 6000 Hz fixtures.' }
 
     $project = Join-Path $Repo 'tests\Rifflo.BrowserTreeProbe\BrowserTreeAudioProbe.csproj'

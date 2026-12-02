@@ -7,14 +7,14 @@ internal sealed record ProcessIdentity(
     uint Id, uint ParentId, long CreatedAt, string ImagePath, string PackageFamily, string AppId,
     IReadOnlyList<string> WindowAppIds, string SnapshotName = "");
 
-internal readonly record struct ActiveAudioSession(uint ProcessId, bool Muted, string? EndpointId = null, float? Peak = null);
+internal readonly record struct ActiveAudioSession(uint ProcessId, bool? Muted, string? EndpointId = null, float? Peak = null);
 
 internal enum MatchState { Missing, Ambiguous, Waiting, Muted, Matched }
 internal enum MatchBasis { None, ExactIdentity, Executable, ShellRegistration, SignedKuGou, NowPlayingSession }
 internal enum MatchReason
 {
     NoIdentity, NoActiveAudio, ConflictingIdentity, MultipleInstances, UnverifiedProcessTree, UntrustedSignature, MutedSession, Matched,
-    UnresolvedBrowserInstance, UnverifiedBrowserOwner
+    UnresolvedBrowserInstance, UnverifiedBrowserOwner, VolumeUnavailable
 }
 
 internal readonly record struct AudioMatch(MatchState State, MatchBasis Basis, MatchReason Reason,
@@ -29,7 +29,7 @@ internal static class AudioSourceMatcher
         string source, IReadOnlyDictionary<uint, ProcessIdentity> processes, IReadOnlyList<ActiveAudioSession> audio,
         Func<string, IReadOnlyList<string>>? registeredTargets = null, Func<ProcessIdentity, bool>? trustedKuGou = null,
         IReadOnlyList<string>? competitors = null, AudioOwnershipProbe? ownershipProbe = null,
-        BrowserMediaOwner? browserOwner = null)
+        BrowserMediaOwner? browserOwner = null, bool hasUnidentifiedCompetitor = false)
     {
         AudioMatch match;
         if (Equal(source, "kugou") && trustedKuGou is not null)
@@ -57,9 +57,15 @@ internal static class AudioSourceMatcher
             }
         }
 
-        if (match.Process is { } target && competitors is { Count: > 0 } &&
-            HasCompetingSource(source, target, match.Instance ?? target, processes, audio, registeredTargets, competitors))
-            return new(MatchState.Ambiguous, match.Basis, MatchReason.ConflictingIdentity);
+        if (match.Process is { } target)
+        {
+            var instance = match.Instance ?? target;
+            // A playing session with no app ID can share the matched Edge process tree.
+            if ((hasUnidentifiedCompetitor && (IsPossibleEdgeProcess(instance) || IsPossibleEdgeProcess(target))) ||
+                (competitors is { Count: > 0 } &&
+                    HasCompetingSource(source, target, instance, processes, audio, registeredTargets, competitors)))
+                return new(MatchState.Ambiguous, match.Basis, MatchReason.ConflictingIdentity);
+        }
 
         if (match.State == MatchState.Matched && match.Process is { } matched)
         {
@@ -185,8 +191,10 @@ internal static class AudioSourceMatcher
 
         // Process loopback can include audio before per-session attenuation. Do not mix a muted
         // session into the visualizer when another active session in the same tree is unmuted.
-        if (related.Any(session => session.Muted))
+        if (related.Any(session => session.Muted == true))
             return new(MatchState.Muted, basis, MatchReason.MutedSession, root);
+        if (related.Any(session => session.Muted is null))
+            return new(MatchState.Ambiguous, basis, MatchReason.VolumeUnavailable);
 
         return new(MatchState.Matched, basis, MatchReason.Matched, root);
     }
@@ -304,8 +312,10 @@ internal static class AudioSourceMatcher
         var included = audio.Where(session => DescendsFrom(session.ProcessId, target.Id, processes, allowUnverified: true)).ToArray();
         if (included.Any(session => !approvedPids.Contains(session.ProcessId)))
             return new(MatchState.Ambiguous, basis, MatchReason.UnverifiedProcessTree);
-        if (included.Any(session => session.Muted))
+        if (included.Any(session => session.Muted == true))
             return new(MatchState.Muted, basis, MatchReason.MutedSession, target, instance, registrationTarget);
+        if (included.Any(session => session.Muted is null))
+            return new(MatchState.Ambiguous, basis, MatchReason.VolumeUnavailable);
 
         return new(MatchState.Matched, basis, MatchReason.Matched, target, instance, registrationTarget);
 

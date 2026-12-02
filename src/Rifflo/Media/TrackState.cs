@@ -17,7 +17,8 @@ public sealed record TrackState(string Source, string Title, string Artist, Play
 
     internal bool HasTitle => !string.IsNullOrWhiteSpace(Title);
     internal bool IsPlaying => State == PlayState.Playing && HasTitle && !IsTransition;
-    internal bool IsSameSession(TrackState other) => SessionId == other.SessionId && MediaSelection.SourceEquals(Source, other.Source);
+    internal bool IsSameSession(TrackState other) => SessionId == other.SessionId &&
+        (SessionId != 0 || MediaSelection.SourceEquals(Source, other.Source));
 
     public static TrackState Empty { get; } = new("", "", "", PlayState.None) { AudioEligible = false };
 }
