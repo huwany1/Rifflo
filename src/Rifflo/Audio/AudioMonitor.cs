@@ -13,7 +13,9 @@ internal sealed record AudioTiming(int MatchGrace, int ActivationTimeout, int Fi
 }
 
 internal sealed record AudioObservation(AudioMatch Match, IReadOnlyList<ActiveAudioSession> Sessions,
-    AudioOwnershipEvidence? OwnershipEvidence = null);
+    AudioOwnershipEvidence? OwnershipEvidence = null, bool TopologyChanged = false);
+
+internal enum AudioSourceChange { Session, EndpointList, OutputTopology }
 
 internal interface IAudioSource : IDisposable
 {
@@ -38,7 +40,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
     private readonly object gate = new();
     // Native COM calls and recorder activation can outlive a timed-out managed wait.
     private readonly SemaphoreSlim nativeSlots = new(4, 4);
-    private readonly Func<Action, Action, IAudioSource> createSource;
+    private readonly Func<Action<AudioSourceChange>, IAudioSource> createSource;
     private readonly Func<ProcessIdentity, CancellationToken, Task<IAudioRecorder?>> openRecorder;
     private readonly AudioTiming timing;
     private readonly bool collectDiagnostics;
@@ -57,7 +59,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
     private long sampleGeneration;
     private float bandWakeThreshold;
 
-    internal AudioMonitor(Func<Action, Action, IAudioSource> createSource,
+    internal AudioMonitor(Func<Action<AudioSourceChange>, IAudioSource> createSource,
         Func<ProcessIdentity, CancellationToken, Task<IAudioRecorder?>> openRecorder, AudioTiming timing,
         bool collectDiagnostics = false, bool collectOwnershipEvidence = false)
     {
@@ -453,6 +455,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
     {
         private readonly SemaphoreSlim wake = new(0, 1);
         private long evidence;
+        private long endpointNotification;
         private int topology;
         private TrackTransition? transition;
 
@@ -479,6 +482,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
         public TaskCompletionSource Ready { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool IsCurrent => ReferenceEquals(this, Volatile.Read(ref Owner.current)) && !ExternalToken.IsCancellationRequested;
         public long Evidence => Volatile.Read(ref evidence);
+        public long EndpointNotification => Volatile.Read(ref endpointNotification);
         public int Topology => Volatile.Read(ref topology);
         public TrackTransition? Transition => Volatile.Read(ref transition);
 
@@ -498,18 +502,25 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
 
         public void CompleteTransition() => Volatile.Write(ref transition, null);
 
-        public void Observe(bool devicesChanged)
+        public void Observe(AudioSourceChange change, int? expectedTopology = null)
         {
             lock (Owner.gate)
             {
-                if (!IsCurrent)
+                if (!IsCurrent || (expectedTopology.HasValue && expectedTopology != topology))
                     return;
 
-                Interlocked.Increment(ref evidence);
-                if (devicesChanged)
-                    Interlocked.Increment(ref topology);
+                // Generic endpoint events can refer to input devices. Wait for the output
+                // inventory before invalidating sample approval.
+                if (change == AudioSourceChange.EndpointList)
+                    Interlocked.Increment(ref endpointNotification);
+                else
+                {
+                    Interlocked.Increment(ref evidence);
+                    if (change == AudioSourceChange.OutputTopology)
+                        Interlocked.Increment(ref topology);
+                }
             }
-            if (devicesChanged)
+            if (change == AudioSourceChange.OutputTopology)
                 Owner.CancelTransition(this);
             Signal();
         }
@@ -543,6 +554,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
         private long lastAttempt = long.MinValue / 2;
         private long inspectedEvidence = -1;
         private long expiryRecheck = long.MinValue;
+        private long inspectedEndpointNotification;
         private int topology;
         private int failures;
 
@@ -564,18 +576,21 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
                 }
 
                 var evidence = request.Evidence;
+                var endpointNotification = request.EndpointNotification;
                 var transition = request.Transition;
                 bool newEvidence = evidence != inspectedEvidence;
                 bool evidenceDue = newEvidence && (transition is not null || now - lastAttempt >= timing.EvidenceInterval);
-                bool matchDue = now >= nextMatch || evidenceDue;
+                bool endpointCheckDue = endpointNotification != inspectedEndpointNotification;
+                bool matchDue = now >= nextMatch || evidenceDue || endpointCheckDue;
                 CheckHealth(now, newEvidence, matchDue);
                 if (!request.IsCurrent)
                     return;
                 if (state == AudioCaptureState.Connecting && capture is null && now >= waitingUntil)
                     Fail(missingReason);
 
-                if (now >= nextMatch || evidenceDue)
+                if (now >= nextMatch || evidenceDue || endpointCheckDue)
                 {
+                    inspectedEndpointNotification = endpointNotification;
                     await MatchAsync(now, evidence).ConfigureAwait(false);
                     continue;
                 }
@@ -653,6 +668,14 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
                     observation = null;
                     Fail(AudioCaptureReason.CaptureFailed);
                 }
+                return;
+            }
+
+            if (inspected.TopologyChanged)
+            {
+                // Session evidence can change during enumeration without superseding
+                // the confirmed change to the active output inventory.
+                request.Observe(AudioSourceChange.OutputTopology, topology);
                 return;
             }
 
@@ -941,12 +964,12 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
 
         public SourceLease(AudioMonitor owner, Request request)
         {
-            Backend = owner.createSource(() => Observe(false), () => Observe(true));
+            Backend = owner.createSource(Observe);
 
-            void Observe(bool topology)
+            void Observe(AudioSourceChange change)
             {
                 if (Volatile.Read(ref retired) == 0)
-                    request.Observe(topology);
+                    request.Observe(change);
             }
         }
 

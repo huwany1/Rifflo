@@ -136,6 +136,33 @@ internal static class AudioMonitorChecks
         await WaitFor(() => monitor.CaptureStatus.State == AudioCaptureState.Live);
     }
 
+    public static async Task RenderTopologyNotifications()
+    {
+        var fixture = new Fixture();
+        await using var monitor = fixture.CreateMonitor(timing: Timing with { IdentityInterval = 15_000, PacketGrace = 15_000 });
+        var track = new TrackState("First", "Playing track", "", PlayState.Playing) { SessionId = 1 };
+        var samples = Tone(115, SpectrumAnalyzer.Size);
+        var recorder = await Play(fixture, monitor, track, samples);
+        long packets = monitor.PacketCount;
+        long inspections = monitor.MatchAttemptCount;
+
+        var source = fixture.LastSource;
+        source.DeviceListChanged();
+        recorder.Emit(samples);
+        Check(monitor.PacketCount == packets + 1,
+            "An unrelated device arrival must preserve approval until the active output inventory is compared.");
+        await WaitFor(() => monitor.MatchAttemptCount > inspections);
+        Check(monitor.CaptureStatus.State == AudioCaptureState.Live && !recorder.Disposed.Task.IsCompleted && fixture.Created == 1,
+            "An unchanged render inventory must keep the recorder.");
+
+        fixture.RenderTopologyChanged();
+        source.DeviceListChanged();
+        await recorder.Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitFor(() => fixture.Created == 2 && monitor.CaptureStatus.Recording);
+        fixture.LastRecorder.Emit(samples);
+        await WaitFor(() => monitor.CaptureStatus.State == AudioCaptureState.Live);
+    }
+
     public static async Task FailedMatchAndCapture()
     {
         var fixture = new Fixture { Match = _ => new(MatchState.Ambiguous, MatchBasis.ExactIdentity, MatchReason.MultipleInstances) };
@@ -797,6 +824,7 @@ internal static class AudioMonitorChecks
         private int created;
         private FakeRecorder? recorder;
         private FakeSource? activeSource;
+        private int renderTopologyChanged;
         public Func<string, AudioMatch> Match { get; set; } = _ => Matched(First);
         public Func<AudioCompetition, AudioMatch>? MatchCompetition { get; set; }
         public Func<string, BrowserMediaOwner?, AudioMatch>? MatchBrowserOwner { get; set; }
@@ -805,11 +833,13 @@ internal static class AudioMonitorChecks
         public int Created => Volatile.Read(ref created);
         public FakeRecorder LastRecorder => Volatile.Read(ref recorder)!;
         public FakeSource LastSource => Volatile.Read(ref activeSource)!;
+        public void RenderTopologyChanged() => Volatile.Write(ref renderTopologyChanged, 1);
+        public bool TakeRenderTopologyChange() => Interlocked.Exchange(ref renderTopologyChanged, 0) != 0;
 
         public AudioMonitor CreateMonitor(bool collectDiagnostics = false, bool collectOwnershipEvidence = false,
-            AudioTiming? timing = null) => new((changed, topologyChanged) =>
+            AudioTiming? timing = null) => new(changed =>
         {
-            var source = new FakeSource(this, changed, topologyChanged);
+            var source = new FakeSource(this, changed);
             Volatile.Write(ref activeSource, source);
             return source;
         }, (target, token) =>
@@ -823,15 +853,23 @@ internal static class AudioMonitorChecks
         }, timing ?? Timing, collectDiagnostics, collectOwnershipEvidence);
     }
 
-    private sealed class FakeSource(Fixture owner, Action changed, Action topologyChanged) : IAudioSource
+    private sealed class FakeSource(Fixture owner, Action<AudioSourceChange> changed) : IAudioSource
     {
         public TaskCompletionSource Disposed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public AudioObservation Inspect(string source, AudioCompetition competition, int topology, bool includeLevels,
             bool includeOwnershipEvidence, BrowserMediaOwner? browserOwner, CancellationToken token)
-            => new(owner.MatchBrowserOwner?.Invoke(source, browserOwner) ?? owner.MatchCompetition?.Invoke(competition) ?? owner.Match(source), [],
+        {
+            if (owner.TakeRenderTopologyChange())
+            {
+                Changed();
+                return new(default, [], TopologyChanged: true);
+            }
+            return new(owner.MatchBrowserOwner?.Invoke(source, browserOwner) ?? owner.MatchCompetition?.Invoke(competition) ?? owner.Match(source), [],
                 includeOwnershipEvidence ? owner.OwnershipEvidence : null);
-        public void Changed() => changed();
-        public void TopologyChanged() => topologyChanged();
+        }
+        public void Changed() => changed(AudioSourceChange.Session);
+        public void DeviceListChanged() => changed(AudioSourceChange.EndpointList);
+        public void TopologyChanged() => changed(AudioSourceChange.OutputTopology);
         public void Dispose() => Disposed.TrySetResult();
     }
 

@@ -206,6 +206,7 @@ internal sealed class ObsBrowserSource : IDisposable
         var ping = "ping"u8.ToArray();
         var ack = "ack"u8.ToArray();
         long version = 0;
+        Task<ValueWebSocketReceiveResult>? pendingMessage = null;
         try
         {
             ChangeSubscriberCount(1);
@@ -215,27 +216,44 @@ internal sealed class ObsBrowserSource : IDisposable
                 var changed = CopyLatestFrame(frame, ref version);
                 if (changed is not null)
                 {
+                    // Read close messages while the image is idle. Keep the read for the next frame or heartbeat.
+                    pendingMessage ??= socket.ReceiveAsync(message.AsMemory(), timeout.Token).AsTask();
                     try
                     {
-                        await changed.WaitAsync(HeartbeatInterval, timeout.Token);
-                        continue;
+                        await Task.WhenAny(changed, pendingMessage).WaitAsync(HeartbeatInterval, timeout.Token);
+                        if (!pendingMessage.IsCompleted)
+                            continue;
                     }
                     catch (TimeoutException) { }
                 }
 
                 timeout.CancelAfter(ClientTimeout);
+                if (pendingMessage?.IsCompleted == true)
+                {
+                    if ((await pendingMessage).MessageType == WebSocketMessageType.Close)
+                        await ReplyToCloseAsync(socket, timeout.Token);
+                    break;
+                }
+
                 if (changed is null)
                     await socket.SendAsync(frame.AsMemory(), WebSocketMessageType.Binary, endOfMessage: true, timeout.Token);
                 else
                     await socket.SendAsync(ping.AsMemory(), WebSocketMessageType.Text, endOfMessage: true, timeout.Token);
 
-                if (!await ExpectMessageAsync(socket, message, ack, timeout.Token))
+                var acknowledged = await ExpectMessageAsync(socket, message, ack, timeout.Token, pendingMessage);
+                pendingMessage = null;
+                if (!acknowledged)
                     break;
             }
         }
         finally
         {
             ChangeSubscriberCount(-1);
+            if (pendingMessage is not null)
+            {
+                timeout.Cancel();
+                await pendingMessage;
+            }
         }
     }
 
@@ -268,12 +286,19 @@ internal sealed class ObsBrowserSource : IDisposable
             SubscriberDemandChanged?.Invoke();
     }
 
-    private static async Task<bool> ExpectMessageAsync(WebSocket socket, byte[] buffer, byte[] expected, CancellationToken cancellation)
+    private static async Task<bool> ExpectMessageAsync(WebSocket socket, byte[] buffer, byte[] expected,
+        CancellationToken cancellation, Task<ValueWebSocketReceiveResult>? pendingMessage = null)
     {
-        var result = await socket.ReceiveAsync(buffer.AsMemory(), cancellation);
+        var result = pendingMessage is null ? await socket.ReceiveAsync(buffer.AsMemory(), cancellation) : await pendingMessage;
+        if (result.MessageType == WebSocketMessageType.Close)
+            await ReplyToCloseAsync(socket, cancellation);
         return result.MessageType == WebSocketMessageType.Text
             && result.EndOfMessage && buffer.AsSpan(0, result.Count).SequenceEqual(expected);
     }
+
+    private static Task ReplyToCloseAsync(WebSocket socket, CancellationToken cancellation) =>
+        socket.CloseOutputAsync(socket.CloseStatus is null or WebSocketCloseStatus.Empty
+            ? WebSocketCloseStatus.NormalClosure : socket.CloseStatus.Value, socket.CloseStatusDescription, cancellation);
 
     private static TaskCompletionSource NewFrameSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 

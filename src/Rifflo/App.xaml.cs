@@ -1,3 +1,4 @@
+using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Windows;
@@ -17,7 +18,16 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs args)
     {
         base.OnStartup(args);
-        var (instanceName, trayName) = GetInstanceIdentity();
+        string settingsPath;
+        try { settingsPath = SettingsStore.CurrentUserPath; }
+        catch (Exception error) when (error is ArgumentException or IOException)
+        {
+            Console.Error.WriteLine("RIFFLO_SETTINGS_PATH 无法解析为有效的设置文件路径。");
+            Shutdown(1);
+            return;
+        }
+
+        var (instanceName, trayName) = GetInstanceIdentity(settingsPath);
         _showSettings = new EventWaitHandle(false, EventResetMode.AutoReset, instanceName + ".Settings");
         _mutex = new Mutex(initiallyOwned: true, instanceName, out _ownsMutex);
         if (!_ownsMutex)
@@ -34,7 +44,7 @@ public partial class App : Application
         }
 
         var testMediaPrefix = instanceName == InstanceName ? null : Environment.GetEnvironmentVariable("RIFFLO_TEST_MEDIA_PREFIX")?.Trim();
-        _controller = new AppController(this, trayName, testMediaPrefix);
+        _controller = new AppController(this, trayName, testMediaPrefix, new SettingsStore(settingsPath));
         _settingsWait = ThreadPool.RegisterWaitForSingleObject(_showSettings, (_, _) =>
         {
             if (!Dispatcher.HasShutdownStarted)
@@ -43,9 +53,9 @@ public partial class App : Application
         _controller.Start();
     }
 
-    private static (string InstanceName, string TrayName) GetInstanceIdentity()
+    private static (string InstanceName, string TrayName) GetInstanceIdentity(string path)
     {
-        var path = SettingsStore.CurrentUserPath;
+        path = SettingsStore.InstanceIdentityPath(path);
         if (string.Equals(path, SettingsStore.DefaultPath, StringComparison.OrdinalIgnoreCase))
             return (InstanceName, "Rifflo");
 

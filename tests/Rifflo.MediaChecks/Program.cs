@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using Rifflo.Media;
 using Windows.Foundation;
@@ -8,8 +9,20 @@ using PlaybackStatus = Windows.Media.Control.GlobalSystemMediaTransportControlsS
 
 var tests = new (string Name, Func<Task> Check)[]
 {
+    ("Queued metadata events cannot supersede an expired display deadline", CheckQueuedMetadataDeadline),
+    ("A previous display deadline cannot erase successfully recovered metadata", CheckRetiredMetadataDeadline),
+    ("Blocked metadata cancellation is bounded while each player can publish new titles", CheckMetadataCancellationLimit),
+    ("A pending media manager request times out and a new manager can start", CheckPendingStartupRecovery),
+    ("Hung media activations and their cancellations share a bounded retry budget", CheckStartupActivationLimit),
+    ("Transient media manager startup errors recover without leaving old subscriptions", CheckStartupRecovery),
+    ("Repeated media startup errors back off and disposal cancels the wait", CheckStartupDisposal),
+    ("Disposal abandons a pending media manager request without waiting for WinRT cancellation", CheckStartupRequestDisposal),
     ("Slow and late current metadata can recover, but obsolete results cannot overwrite it", CheckMetadata),
+    ("Repeated pending metadata notifications cannot keep the previous title indefinitely", CheckContinuousPendingMetadata),
+    ("Pending metadata for different sessions gets independent display deadlines", CheckIndependentMetadataDeadlines),
     ("A hung metadata read is canceled at a hard deadline without blocking media updates", CheckHardTimeout),
+    ("Canceling superseded metadata does not stall new tracks or other players", CheckSupersededCancellation),
+    ("Canceling pending metadata does not stall media monitor disposal", CheckDisposalCancellation),
     ("Playback and session events restore a missing AUMID on the same wrapper", CheckSourceRecovery),
     ("The first completed title can restore the session AUMID without a further event", CheckFirstTitleRecoversSource),
     ("A current-session change alone can restore a missing AUMID and select its wrapper", CheckCurrentChangeRecoversSource),
@@ -32,6 +45,165 @@ foreach (var (name, check) in tests)
 }
 return failed == 0 ? 0 : 1;
 
+static async Task CheckPendingStartupRecovery()
+{
+    var first = new Operation<Manager>();
+    var obsolete = new Session("Obsolete track", "Obsolete.Player");
+    var obsoleteManager = new Manager { Current = obsolete, Sessions = [obsolete] };
+    await using var fixture = new Fixture(new Session("Recovered track"));
+    var failures = new ConcurrentQueue<bool>();
+    fixture.Monitor.StartupFailureChanged += failures.Enqueue;
+    int attempts = 0;
+    fixture.SessionManager.Request = () => Interlocked.Increment(ref attempts) == 1
+        ? first : Operation<Manager>.Ready(fixture.SessionManager);
+
+    var startup = fixture.Monitor.StartAsync();
+    await first.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+    try
+    {
+        await startup.WaitAsync(TimeSpan.FromSeconds(8));
+        await fixture.WaitFor(state => state.Title == "Recovered track");
+        Require(attempts == 2 && first.CancelCalls == 1 && failures.SequenceEqual([true, false]),
+            "Report the activation timeout, cancel the first request once, and recover on the second attempt.");
+    }
+    finally { first.Complete(obsoleteManager); }
+    fixture.Session.ChangeMetadata(Ready("Updated track"));
+    await fixture.WaitFor(state => state.Title == "Updated track");
+    Require(obsoleteManager.SubscriptionCount == 0 && obsolete.SubscriptionCount == 0 && !fixture.ObservedObsoleteTrack,
+        "An old activation that finishes after timeout cannot attach its sessions or take over.");
+}
+
+static async Task CheckStartupActivationLimit()
+{
+    var releaseFirstCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var secondCancellationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var first = new Operation<Manager> { OnCancel = () => releaseFirstCancellation.Task.GetAwaiter().GetResult() };
+    var second = new Operation<Manager> { OnCancel = () => secondCancellationEntered.TrySetResult() };
+    var abandoned = new Session("Obsolete track", "Obsolete.Player");
+    var abandonedManager = new Manager { Current = abandoned, Sessions = [abandoned] };
+    await using var fixture = new Fixture(new Session("Recovered track"));
+    int attempts = 0;
+    fixture.SessionManager.Request = () => Interlocked.Increment(ref attempts) switch
+    {
+        1 => first,
+        2 => second,
+        _ => Operation<Manager>.Ready(fixture.SessionManager)
+    };
+
+    var startup = fixture.Monitor.StartAsync();
+    bool firstCompleted = false;
+    try
+    {
+        await secondCancellationEntered.Task.WaitAsync(TimeSpan.FromSeconds(13));
+        first.Complete(abandonedManager);
+        firstCompleted = true;
+        await Task.Delay(1500);
+        Require(attempts == 2 && first.CancelCalls == 1 && second.CancelCalls == 1 && !startup.IsCompleted,
+            "A still-pending read and a still-pending cancellation each occupy a slot, with no third activation yet.");
+
+        releaseFirstCancellation.TrySetResult();
+        await startup.WaitAsync(TimeSpan.FromSeconds(7));
+        await fixture.WaitFor(state => state.Title == "Recovered track");
+        Require(attempts == 3 && abandonedManager.SubscriptionCount == 0,
+            "When one slot is fully released, startup retries without accepting the stale result.");
+        await fixture.Monitor.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(1));
+    }
+    finally
+    {
+        if (!firstCompleted)
+            first.Complete(abandonedManager);
+        second.Complete(abandonedManager);
+        releaseFirstCancellation.TrySetResult();
+    }
+}
+
+static async Task CheckStartupRecovery()
+{
+    var pending = new Operation<Properties>();
+    var unavailable = new Session("Old track", "Unavailable.Player") { InitialMetadata = pending };
+    var recovered = new Session("Recovered track", "Available.Player");
+    var healthyManager = new Manager { Current = recovered, Sessions = [recovered] };
+    await using var fixture = new Fixture(unavailable);
+    var failures = new ConcurrentQueue<bool>();
+    fixture.Monitor.StartupFailureChanged += failures.Enqueue;
+    var initialManager = fixture.SessionManager;
+    int attempts = 0;
+    initialManager.Request = () => ++attempts switch
+    {
+        1 => throw new InvalidOperationException("Media manager unavailable"),
+        2 => Operation<Manager>.Ready(initialManager),
+        _ => Operation<Manager>.Ready(healthyManager)
+    };
+    initialManager.GetCurrent = () => throw new InvalidOperationException("Media session snapshot unavailable");
+
+    await fixture.Start();
+    await fixture.WaitFor(state => state is { Title: "Recovered track", AudioEligible: true });
+    pending.Complete(new("Obsolete track"));
+    initialManager.NotifySessions();
+    Require(attempts == 3 && initialManager.SubscriptionCount == 0 && unavailable.SubscriptionCount == 0 &&
+        healthyManager.SubscriptionCount == 2 && recovered.SubscriptionCount == 2 &&
+        fixture.Monitor.Sources.SequenceEqual(["Available.Player"]) && !fixture.ObservedObsoleteTrack &&
+        failures.SequenceEqual([true, false]),
+        "Detach the partial initialization and publish a single failure and recovery.");
+    recovered.ChangeMetadata(Ready("Updated track"));
+    await fixture.WaitFor(state => state.Title == "Updated track");
+}
+
+static async Task CheckStartupDisposal()
+{
+    await using var fixture = new Fixture(new Session(""));
+    var failures = new ConcurrentQueue<bool>();
+    fixture.Monitor.StartupFailureChanged += failures.Enqueue;
+    var attempts = new ConcurrentQueue<long>();
+    var thirdAttempt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    fixture.SessionManager.Request = () =>
+    {
+        attempts.Enqueue(Stopwatch.GetTimestamp());
+        if (attempts.Count == 3)
+            thirdAttempt.TrySetResult();
+        throw new InvalidOperationException("Media manager unavailable");
+    };
+
+    var startup = fixture.Monitor.StartAsync();
+    await thirdAttempt.Task.WaitAsync(TimeSpan.FromSeconds(4));
+    var times = attempts.ToArray();
+    Require(Stopwatch.GetElapsedTime(times[0], times[1]) >= TimeSpan.FromMilliseconds(400) &&
+        Stopwatch.GetElapsedTime(times[1], times[2]) >= TimeSpan.FromMilliseconds(850) && !startup.IsCompleted,
+        "Use increasing retry delays while initialization is unavailable.");
+
+    await fixture.Monitor.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(1));
+    Require(startup.IsCanceled && attempts.Count == 3 && failures.SequenceEqual([true]),
+        "Cancel startup and its retry delay on exit without reporting recovery.");
+}
+
+static async Task CheckStartupRequestDisposal()
+{
+    var cancellationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var unblockCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var pending = new Operation<Manager> { OnCancel = () =>
+    {
+        cancellationEntered.TrySetResult();
+        unblockCancellation.Task.GetAwaiter().GetResult();
+    } };
+    await using var fixture = new Fixture(new Session(""));
+    fixture.SessionManager.Request = () => pending;
+    try
+    {
+        var startup = fixture.Monitor.StartAsync();
+        await pending.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        var disposal = fixture.Monitor.DisposeAsync().AsTask();
+        await cancellationEntered.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        await disposal.WaitAsync(TimeSpan.FromSeconds(4));
+        Require(startup.IsCanceled && pending.CancelCalls == 1 && fixture.SessionManager.SubscriptionCount == 0,
+            "A pending manager is canceled once and cannot publish after disposal.");
+    }
+    finally
+    {
+        pending.Complete(fixture.SessionManager);
+        unblockCancellation.TrySetResult();
+    }
+}
+
 static async Task CheckMetadata()
 {
     await using var fixture = new Fixture(new("Original track"));
@@ -53,11 +225,13 @@ static async Task CheckMetadata()
     late.Complete(new("Still-current late track"));
     await fixture.WaitFor(state => state is { Title: "Still-current late track", AudioEligible: true });
 
-    var obsolete = new Operation<Properties>();
+    var canceledObsolete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var obsolete = new Operation<Properties> { OnCancel = () => canceledObsolete.TrySetResult() };
     fixture.Session.ChangeMetadata(obsolete);
     await fixture.WaitFor(state => state is { Title: "", IsTransition: false, AudioEligible: false });
     fixture.Session.ChangeMetadata(Ready("Newer track"));
     await fixture.WaitFor(state => state.Title == "Newer track");
+    await canceledObsolete.Task.WaitAsync(TimeSpan.FromSeconds(4));
     Require(obsolete.CancelCalls == 1, "A superseded operation is canceled once.");
     obsolete.Complete(new("Obsolete track"));
     await Task.Delay(350);
@@ -73,6 +247,147 @@ static async Task CheckMetadata()
     await Task.Delay(150);
     Require(fixture.State.Title == "Rapid update" && !fixture.ObservedObsoleteTrack,
         "Interleaved playback and title notifications cannot reapply an older result before a timeout.");
+}
+
+static async Task CheckContinuousPendingMetadata()
+{
+    await using var fixture = new Fixture(new("Original track"));
+    await fixture.Start();
+    await fixture.WaitFor(state => state.Title == "Original track");
+
+    Operation<Properties>? pending = null;
+    for (int update = 0; update < 5; update++)
+    {
+        var obsolete = pending;
+        pending = new();
+        fixture.Session.ChangeMetadata(pending);
+        await pending.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        obsolete?.Complete(new("Obsolete track"));
+        await Task.Delay(650);
+        if (update == 0)
+            Require(fixture.State.Title == "Original track", "Keep the title during the ordinary metadata grace period.");
+    }
+
+    Require(fixture.State is { Title: "", IsTransition: false, AudioEligible: false },
+        $"The stale caption was still {fixture.State.Title} after more than three seconds of unanswered current requests.");
+    Require(pending!.CancelCalls == 0 && !fixture.ObservedObsoleteTrack,
+        "Ignore superseded results and let the current request recover after its display deadline.");
+
+    pending.Complete(new("Original track"));
+    await fixture.WaitFor(state => state is { Title: "Original track", AudioEligible: true });
+    var next = new Operation<Properties>();
+    fixture.Session.ChangeMetadata(next);
+    await next.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+    await Task.Delay(350);
+    Require(fixture.State is { Title: "Original track", IsTransition: false, AudioEligible: true },
+        "A successful identical title refresh gives the next pending read a new grace period.");
+    next.Complete(new("Changed track"));
+    await fixture.WaitFor(state => state.Title == "Changed track");
+}
+
+static async Task CheckQueuedMetadataDeadline()
+{
+    var selected = new Session("Original track");
+    var other = new Session("Other track", "") { Status = PlaybackStatus.Paused };
+    await using var fixture = new Fixture(selected, other);
+    await fixture.Start();
+    await fixture.WaitFor(state => state.Title == "Original track");
+
+    var pending = Enumerable.Range(0, 10).Select(_ => new Operation<Properties>()).ToArray();
+    var sample = new TaskCompletionSource<TrackState>(TaskCreationOptions.RunContinuationsAsynchronously);
+    int reads = 0;
+    selected.BeforeReadMetadata = () =>
+    {
+        int index = reads++;
+        if (index == 0)
+            return;
+
+        // Each native call queues one more notification ahead of its own display timeout.
+        Thread.Sleep(150);
+        if (index == 3)
+        {
+            other.AppId = "Other.Player";
+            other.NotifyPlayback();
+        }
+        if (index + 1 < pending.Length)
+            selected.ChangeMetadata(pending[index + 1]);
+        if (index == 8)
+            sample.TrySetResult(fixture.State);
+    };
+
+    try
+    {
+        selected.ChangeMetadata(pending[0]);
+        await pending[0].Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        await Task.Delay(1650);
+        selected.ChangeMetadata(pending[1]);
+
+        var duringBacklog = await sample.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        Require(duringBacklog is { Title: "", IsTransition: false, AudioEligible: false } &&
+            fixture.Monitor.Sources.Contains("Other.Player"),
+            $"The stale title and spectrum must clear while new reads and other player updates continue. Found '{duringBacklog.Title}'.");
+        await pending[^1].Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        selected.BeforeReadMetadata = null;
+        selected.ChangeMetadata(Ready("Recovered track"));
+        await fixture.WaitFor(state => state is { Title: "Recovered track", AudioEligible: true });
+    }
+    finally
+    {
+        foreach (var operation in pending)
+            operation.Complete(new("Obsolete track"));
+    }
+}
+
+static async Task CheckRetiredMetadataDeadline()
+{
+    await using var fixture = new Fixture(new("Original track"));
+    await fixture.Start();
+    await fixture.WaitFor(state => state.Title == "Original track");
+
+    var obsolete = new Operation<Properties>();
+    fixture.Session.ChangeMetadata(obsolete);
+    await obsolete.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+    await Task.Delay(1400);
+    fixture.Session.ChangeMetadata(Ready("Recovered track"));
+    await fixture.WaitFor(state => state.Title == "Recovered track");
+
+    var pending = new Operation<Properties>();
+    fixture.Session.ChangeMetadata(pending);
+    await pending.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+    await Task.Delay(1000);
+    Require(fixture.State is { Title: "Recovered track", IsTransition: false, AudioEligible: true },
+        "An expired previous read cannot clear the successful caption while a separate read is pending.");
+    obsolete.Complete(new("Obsolete track"));
+    pending.Complete(new("New track"));
+    await fixture.WaitFor(state => state.Title == "New track");
+    Require(!fixture.ObservedObsoleteTrack, "Ignore the previous read's late result.");
+}
+
+static async Task CheckIndependentMetadataDeadlines()
+{
+    var first = new Session("Original track");
+    var other = new Session("Other track", "Other.Player");
+    await using var fixture = new Fixture(first, other);
+    await fixture.Start();
+    await fixture.WaitFor(state => state.Title == "Original track");
+
+    var firstPending = new Operation<Properties>();
+    first.ChangeMetadata(firstPending);
+    await firstPending.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+    await Task.Delay(1450);
+
+    var otherPending = new Operation<Properties>();
+    other.ChangeMetadata(otherPending);
+    await otherPending.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+    fixture.SessionManager.ChangeCurrent(other);
+    await fixture.WaitFor(state => state.Title == "Other track");
+    await Task.Delay(1000);
+    Require(fixture.State is { Title: "Other track", IsTransition: false, AudioEligible: true },
+        "An older deadline in one session cannot shorten another player's grace period.");
+
+    firstPending.Complete(new("First recovered"));
+    otherPending.Complete(new("Other recovered"));
+    await fixture.WaitFor(state => state.Title == "Other recovered");
 }
 
 static async Task CheckHardTimeout()
@@ -102,6 +417,131 @@ static async Task CheckHardTimeout()
         Require(hung.CancelCalls == 1, "A cancellation still in progress is not repeated on recovery.");
     }
     finally { unblockCancellation.TrySetResult(); }
+}
+
+static async Task CheckMetadataCancellationLimit()
+{
+    var players = Enumerable.Range(0, 5).Select(index => new Session($"Original {index}", $"Player.{index}")).ToArray();
+    await using var fixture = new Fixture(players[0], players[1..]);
+    var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var releaseOthers = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    try
+    {
+        await fixture.Start();
+        await fixture.WaitFor(state => state.Title == "Original 0");
+        var first = await Supersede(players[0], "First replacement", releaseFirst.Task);
+        await first.Entered.WaitAsync(TimeSpan.FromSeconds(4));
+
+        var repeated = new List<Operation<Properties>>();
+        for (int update = 0; update < 6; update++)
+        {
+            var result = await Supersede(players[0], $"Repeated replacement {update}", releaseOthers.Task);
+            repeated.Add(result.Operation);
+        }
+
+        for (int index = 1; index < 4; index++)
+        {
+            var result = await Supersede(players[index], $"Independent replacement {index}", releaseOthers.Task);
+            await result.Entered.WaitAsync(TimeSpan.FromSeconds(4));
+        }
+
+        var atCapacity = await Supersede(players[4], "Replacement at capacity", releaseOthers.Task);
+        await Task.Delay(250);
+        Require(first.Operation.CancelCalls == 1 && repeated.All(operation => operation.CancelCalls == 0),
+            "One session cannot queue up several blocked cancellations.");
+        Require(atCapacity.Operation.CancelCalls == 0 && !fixture.ObservedObsoleteTrack,
+            "With four blocked cancellations, another player's replacement still arrives without queuing more cancellation.");
+
+        releaseFirst.TrySetResult();
+        bool capacityRecovered = false;
+        for (int update = 0; update < 5 && !capacityRecovered; update++)
+        {
+            var result = await Supersede(players[0], $"Recovered capacity {update}", Task.CompletedTask);
+            capacityRecovered = await Task.WhenAny(result.Entered, Task.Delay(150)) == result.Entered;
+        }
+        Require(capacityRecovered, "A completed cancellation frees capacity for the same session and across all sessions.");
+    }
+    finally
+    {
+        releaseFirst.TrySetResult();
+        releaseOthers.TrySetResult();
+    }
+
+    async Task<(Operation<Properties> Operation, Task Entered)> Supersede(Session player, string title, Task release)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var operation = new Operation<Properties> { OnCancel = () =>
+        {
+            entered.TrySetResult();
+            release.GetAwaiter().GetResult();
+        } };
+        fixture.SessionManager.ChangeCurrent(player);
+        player.ChangeMetadata(operation);
+        await operation.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        player.ChangeMetadata(Ready(title));
+        await fixture.WaitFor(state => state.Title == title);
+        operation.Complete(new("Obsolete track"));
+        return (operation, entered.Task);
+    }
+}
+
+static async Task CheckSupersededCancellation()
+{
+    var cancellationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var unblockCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var obsolete = new Operation<Properties> { OnCancel = () =>
+    {
+        cancellationEntered.TrySetResult();
+        unblockCancellation.Task.GetAwaiter().GetResult();
+    } };
+    var wrapper = new Session("Original track");
+    var other = new Session("Other track", "Other.Player");
+    await using var fixture = new Fixture(wrapper, other);
+    try
+    {
+        await fixture.Start();
+        await fixture.WaitFor(state => state.Title == "Original track");
+        wrapper.ChangeMetadata(obsolete);
+        await obsolete.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        wrapper.ChangeMetadata(Ready("Replacement track"));
+        await cancellationEntered.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        await fixture.WaitFor(state => state.Title == "Replacement track");
+
+        fixture.SessionManager.ChangeCurrent(other);
+        await fixture.WaitFor(state => state.Title == "Other track");
+        obsolete.Complete(new("Obsolete track"));
+        fixture.SessionManager.ChangeCurrent(wrapper);
+        await fixture.WaitFor(state => state.Title == "Replacement track");
+        Require(!fixture.ObservedObsoleteTrack && obsolete.CancelCalls == 1,
+            "Keep the replacement title and cancel the retired operation once.");
+    }
+    finally { unblockCancellation.TrySetResult(); }
+}
+
+static async Task CheckDisposalCancellation()
+{
+    var cancellationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var unblockCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var pending = new Operation<Properties> { OnCancel = () =>
+    {
+        cancellationEntered.TrySetResult();
+        unblockCancellation.Task.GetAwaiter().GetResult();
+    } };
+    await using var fixture = new Fixture(new Session("") { InitialMetadata = pending });
+    try
+    {
+        await fixture.Start();
+        await pending.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        var disposal = fixture.Monitor.DisposeAsync().AsTask();
+        await cancellationEntered.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        await disposal.WaitAsync(TimeSpan.FromSeconds(4));
+        Require(pending.CancelCalls == 1, "Shutting down requests cancellation once and finishes even when the provider is blocked.");
+    }
+    finally
+    {
+        pending.Complete(new("Obsolete track"));
+        unblockCancellation.TrySetResult();
+    }
 }
 
 static async Task CheckSourceRecovery()
@@ -224,10 +664,10 @@ internal sealed class Fixture : IAsyncDisposable
     private int sourceChanges;
     private int observedObsoleteTrack;
 
-    public Fixture(Session session, Session? other = null)
+    public Fixture(Session session, params Session[] otherPlayers)
     {
         Session = session;
-        SessionManager = new() { Current = session, Sessions = other is null ? [session] : [session, other] };
+        SessionManager = new() { Current = session, Sessions = [session, .. otherPlayers] };
         Manager.Instance = SessionManager;
         Monitor.Changed += next =>
         {

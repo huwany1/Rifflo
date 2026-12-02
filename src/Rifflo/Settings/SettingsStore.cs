@@ -11,16 +11,52 @@ public sealed class SettingsStore(string path)
 
     internal static string DefaultPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Rifflo", "settings.json");
 
-    internal static string CurrentUserPath
+    internal static string CurrentUserPath => ResolveCurrentUserPath(Environment.GetEnvironmentVariable("RIFFLO_SETTINGS_PATH"));
+
+    internal static string ResolveCurrentUserPath(string? overridePath)
     {
-        get
-        {
-            var overridePath = Environment.GetEnvironmentVariable("RIFFLO_SETTINGS_PATH");
-            return string.IsNullOrWhiteSpace(overridePath) ? DefaultPath : Path.GetFullPath(overridePath);
-        }
+        if (string.IsNullOrEmpty(overridePath))
+            return DefaultPath;
+        if (string.IsNullOrWhiteSpace(overridePath))
+            throw new ArgumentException("An explicit settings path cannot consist only of whitespace.", nameof(overridePath));
+        return Path.GetFullPath(overridePath);
     }
 
     public static SettingsStore ForCurrentUser() => new(CurrentUserPath);
+
+    internal static string InstanceIdentityPath(string path)
+    {
+        const string extendedPrefix = @"\\?\";
+        const string extendedUncPrefix = @"\\?\UNC\";
+        if (!path.StartsWith(extendedPrefix, StringComparison.Ordinal))
+            return path;
+
+        var unc = path.StartsWith(extendedUncPrefix, StringComparison.OrdinalIgnoreCase);
+        var ordinary = unc ? @"\\" + path[extendedUncPrefix.Length..] : path[extendedPrefix.Length..];
+        if (!unc && (ordinary.Length < 3 || !char.IsAsciiLetter(ordinary[0]) || ordinary[1] != ':' || ordinary[2] != '\\'))
+            return path;
+
+        // An extended path can preserve characters and segments that Win32 normally interprets or normalizes.
+        var segments = ordinary[(unc ? 2 : 3)..].Split('\\');
+        if ((unc && segments.Length < 3) || segments.Any(segment => !IsOrdinaryPathSegment(segment)))
+            return path;
+
+        try { return Path.GetFullPath(ordinary) == ordinary ? ordinary : path; }
+        catch (Exception error) when (error is ArgumentException or IOException) { return path; }
+    }
+
+    private static bool IsOrdinaryPathSegment(string segment)
+    {
+        if (segment.Length == 0 || segment[^1] is '.' or ' ' || segment.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            return false;
+
+        var name = segment.Split('.', 2)[0].TrimEnd(' ').ToUpperInvariant();
+        if (name.Length == 4 && (name.StartsWith("COM", StringComparison.Ordinal) || name.StartsWith("LPT", StringComparison.Ordinal)) &&
+            name[3] is >= '0' and <= '9' or '¹' or '²' or '³')
+            return false;
+
+        return name is not ("CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$" or "CLOCK$");
+    }
 
     public AppSettings Load()
     {

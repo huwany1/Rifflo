@@ -3,11 +3,19 @@ const cacheName = "rifflo-obs-shell";
 const shellUrl = new URL("/", self.location.href).href;
 
 async function fetchShell() {
-    const response = await fetch(shellUrl, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(1500) });
-    if (!response.ok || response.headers.get("X-Rifflo-Obs-Shell") !== "1") {
-        throw new Error("Rifflo is unavailable");
+    const request = new AbortController();
+    const deadline = setTimeout(() => request.abort(), 1500);
+    try {
+        const response = await fetch(shellUrl, { cache: "no-store", redirect: "error", signal: request.signal });
+        if (!response.ok || response.headers.get("X-Rifflo-Obs-Shell") !== "1") {
+            throw new Error("Rifflo is unavailable");
+        }
+        // Wait for the page body before replacing or serving the cached shell.
+        await response.clone().arrayBuffer();
+        return response;
+    } finally {
+        clearTimeout(deadline);
     }
-    return response;
 }
 
 self.addEventListener("install", event => {

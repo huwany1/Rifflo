@@ -69,6 +69,7 @@ namespace Windows.Media.Control
         public string? AppId { get; set; } = appId;
         public bool FailSourceRead { get; set; }
         public IAsyncOperation<Properties> InitialMetadata { init => operation = value; }
+        public Action? BeforeReadMetadata { get; set; }
         public PlaybackStatus Status { get; init; } = PlaybackStatus.Playing;
         public int SourceReads => Volatile.Read(ref sourceReads);
 
@@ -83,8 +84,15 @@ namespace Windows.Media.Control
 
         public event Action<Session, PlaybackInfoChangedEventArgs>? PlaybackInfoChanged;
         public event Action<Session, MediaPropertiesChangedEventArgs>? MediaPropertiesChanged;
+        public int SubscriptionCount => (PlaybackInfoChanged?.GetInvocationList().Length ?? 0) +
+            (MediaPropertiesChanged?.GetInvocationList().Length ?? 0);
         public GlobalSystemMediaTransportControlsSessionPlaybackInfo GetPlaybackInfo() => new(Status);
-        public IAsyncOperation<Properties> TryGetMediaPropertiesAsync() => Volatile.Read(ref operation);
+        public IAsyncOperation<Properties> TryGetMediaPropertiesAsync()
+        {
+            var current = Volatile.Read(ref operation);
+            BeforeReadMetadata?.Invoke();
+            return current;
+        }
         public void NotifyPlayback() => PlaybackInfoChanged?.Invoke(this, new());
 
         public void ChangeMetadata(IAsyncOperation<Properties> next)
@@ -99,11 +107,15 @@ namespace Windows.Media.Control
         public static Manager Instance { get; set; } = null!;
         public required IReadOnlyList<Session> Sessions { get; init; }
         public required Session Current { get; set; }
-        public static IAsyncOperation<Manager> RequestAsync() => Operation<Manager>.Ready(Instance);
+        public Func<IAsyncOperation<Manager>>? Request { get; set; }
+        public Func<Session>? GetCurrent { get; set; }
+        public static IAsyncOperation<Manager> RequestAsync() => Instance.Request?.Invoke() ?? Operation<Manager>.Ready(Instance);
         public IReadOnlyList<Session> GetSessions() => Sessions;
-        public Session GetCurrentSession() => Current;
+        public Session GetCurrentSession() => GetCurrent?.Invoke() ?? Current;
         public event Action<Manager, SessionsChangedEventArgs>? SessionsChanged;
         public event Action<Manager, CurrentSessionChangedEventArgs>? CurrentSessionChanged;
+        public int SubscriptionCount => (SessionsChanged?.GetInvocationList().Length ?? 0) +
+            (CurrentSessionChanged?.GetInvocationList().Length ?? 0);
         public void NotifySessions() => SessionsChanged?.Invoke(this, new());
 
         public void ChangeCurrent(Session current)

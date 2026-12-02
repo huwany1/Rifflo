@@ -14,13 +14,13 @@ public sealed partial class AudioMonitor
     }
 
     internal AudioMonitor(bool collectDiagnostics, bool collectOwnershipEvidence)
-        : this(static (sessions, topology) => new WindowsAudioSource(sessions, topology),
+        : this(static changed => new WindowsAudioSource(changed),
             WindowsAudioRecorder.OpenAsync, AudioTiming.Default, collectDiagnostics, collectOwnershipEvidence)
     {
     }
 }
 
-internal sealed class WindowsAudioSource(Action sessionChanged, Action topologyChanged) : IAudioSource
+internal sealed class WindowsAudioSource(Action<AudioSourceChange> changed) : IAudioSource
 {
     private readonly WindowsAppRegistration registrations = new();
     private readonly KuGouExecutableTrust kuGouTrust = new();
@@ -30,12 +30,15 @@ internal sealed class WindowsAudioSource(Action sessionChanged, Action topologyC
     public AudioObservation Inspect(string source, AudioCompetition competition, int revision, bool includeLevels,
         bool includeOwnershipEvidence, BrowserMediaOwner? browserOwner, CancellationToken token)
     {
-        endpoints ??= new AudioEndpointSessions(sessionChanged, topologyChanged);
+        endpoints ??= new AudioEndpointSessions(changed);
+        bool checkEndpointList = endpoints.TakeEndpointListChange();
         if (revision != deviceRevision)
         {
             endpoints.RefreshDevices();
             deviceRevision = revision;
         }
+        else if (checkEndpointList && endpoints.ActiveOutputsChanged())
+            return new(default, [], TopologyChanged: true);
 
         token.ThrowIfCancellationRequested();
         if (!endpoints.HasDevices)

@@ -31,6 +31,44 @@ if (narrow.WidthDip != 240)
     throw new InvalidOperationException("Work-area width did not convert to the target monitor's DIP scale.");
 Console.WriteLine("PASS  Physical work-area width converts to target-monitor DIPs");
 
+if (SettingsStore.ResolveCurrentUserPath(null) != SettingsStore.DefaultPath ||
+    SettingsStore.ResolveCurrentUserPath("") != SettingsStore.DefaultPath ||
+    SettingsStore.ResolveCurrentUserPath("settings.json") != Path.GetFullPath("settings.json"))
+    throw new InvalidOperationException("Missing and valid relative settings paths changed resolution.");
+try
+{
+    SettingsStore.ResolveCurrentUserPath(" \t ");
+    throw new InvalidOperationException("An explicit whitespace path must not resolve to the regular settings file.");
+}
+catch (ArgumentException) { }
+Console.WriteLine("PASS  An explicit whitespace settings path is rejected while absent and relative paths retain their behavior");
+
+if (OperatingSystem.IsWindows())
+{
+    var equivalentPaths = new (string Extended, string Ordinary)[]
+    {
+        (@"\\?\C:\Temp\Rifflo\settings.json", @"C:\Temp\Rifflo\settings.json"),
+        (@"\\?\UNC\Server\Share\Rifflo\settings.json", @"\\Server\Share\Rifflo\settings.json")
+    };
+    foreach (var (extended, ordinary) in equivalentPaths)
+        if (SettingsStore.InstanceIdentityPath(extended) != SettingsStore.InstanceIdentityPath(ordinary))
+            throw new InvalidOperationException("Equivalent settings paths produced different instance identities.");
+
+    string[] extendedOnlyPaths =
+    [
+        @"\\?\C:\Temp\settings.json.",
+        @"\\?\C:\Temp \settings.json",
+        @"\\?\C:\Temp\..\settings.json",
+        @"\\?\C:\Temp\NUL.txt",
+        @"\\?\C:\LPT²\settings.json",
+        @"\\?\Volume{00000000-0000-0000-0000-000000000000}\settings.json"
+    ];
+    foreach (var extended in extendedOnlyPaths)
+        if (SettingsStore.InstanceIdentityPath(extended) != extended)
+            throw new InvalidOperationException("An extended settings path changed its identity under ordinary Win32 rules.");
+    Console.WriteLine("PASS  Settings instance identity folds equivalent drive and UNC paths and preserves extended-only names");
+}
+
 var temporary = Directory.CreateTempSubdirectory("RiffloPlacement-");
 var settingsFile = Path.Combine(temporary.FullName, "settings.json");
 try

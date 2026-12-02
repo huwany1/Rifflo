@@ -125,8 +125,47 @@ internal static class ObsBrowserSourceChecks
         await CloseAsync(afterRestart, cancellation);
         await WaitForAsync(() => !restarted.HasSubscribers, cancellation);
 
+        await CheckClosedSlotReopensAsync(cancellation);
+
         Console.WriteLine($"    OBS transport: 64 frames while one client held its ACK in {fastClientMs:F0} ms; "
             + $"12 static reconnects in {reconnectMs:F0} ms; dispose and same-port rebind in {rebindMs:F0} ms.");
+    }
+
+    private static async Task CheckClosedSlotReopensAsync(CancellationToken cancellation)
+    {
+        using var source = new ObsBrowserSource(0);
+        var address = new Uri(source.Address);
+        var clients = new List<ClientWebSocket>();
+        try
+        {
+            var frame = new byte[ObsBrowserSource.FrameBytes];
+            WriteMarker(frame, 37);
+            for (var index = 0; index < ObsBrowserSource.MaximumFrameConnections; index++)
+            {
+                var client = await ConnectAsync(address, cancellation);
+                clients.Add(client);
+                if (index == 0)
+                {
+                    await WaitForAsync(() => source.HasSubscribers, cancellation);
+                    source.PublishFrame(frame);
+                }
+
+                await CheckFrameAsync(client, expected: 37, cancellation);
+                await AckAsync(client, cancellation);
+            }
+
+            await Task.Delay(45, cancellation);
+            await clients[^1].CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, cancellation);
+            await Task.Delay(160, cancellation);
+
+            using var replacement = await ConnectAsync(address, cancellation);
+            await CheckFrameAsync(replacement, expected: 37, cancellation);
+        }
+        finally
+        {
+            foreach (var client in clients)
+                client.Dispose();
+        }
     }
 
     private static async Task<ClientWebSocket> ConnectAsync(Uri address, CancellationToken cancellation, string? origin = null)

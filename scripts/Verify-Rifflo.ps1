@@ -439,6 +439,30 @@ function Test-ScaledSettings([object]$Settings) {
         @{ dpi = $window.Dpi; bounds = $b; topControls = $visible; lockVisible = $lockVisible; resetVisible = $resetVisible }
 }
 
+function Test-SettingsSaveRecovery([object]$Settings) {
+    $width = Get-SettingControl $Settings 'TextWidth'
+    $original = $width.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).Current.Value
+    Set-SettingNumber $Settings 'TextWidth' 280
+    Wait-Observation 'baseline settings saved' { Read-JsonSnapshot $script:settingsPath } { param($s) $s.textWidth -eq 280 } 5 | Out-Null
+
+    $reader = [IO.File]::Open($script:settingsPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        Set-SettingNumber $Settings 'TextWidth' 290
+        Wait-Observation 'settings report the blocked save' { Find-UiaExact $Settings '设置未保存' } { $true } 5 | Out-Null
+    } finally { $reader.Dispose() }
+
+    $saved = Wait-Observation 'settings automatically save after the lock is released' {
+        Read-JsonSnapshot $script:settingsPath
+    } { param($s) $s.textWidth -eq 290 } 8
+    Wait-Observation 'settings clear the save failure' { $null -eq (Find-UiaExact $Settings '设置未保存') } { param($clear) $clear } 5 | Out-Null
+    Add-Assertion 'a blocked settings save retries after the file becomes available' $true @{ savedTextWidth = $saved.textWidth }
+
+    Set-SettingNumber $Settings 'TextWidth' $original
+    Wait-Observation 'settings recovery test restores the original value' {
+        Read-JsonSnapshot $script:settingsPath
+    } { param($s) $s.textWidth -eq $original } 5 | Out-Null
+}
+
 function Invoke-DesktopVerification {
     $script:rifflo = Start-Rifflo
     $idle = Wait-Diagnostics 'without actively playing media' { param($s) !$s.visible -and !$s.preview -and !$s.capturing }
@@ -453,6 +477,7 @@ function Invoke-DesktopVerification {
     $b = $settingsWindow.Bounds
     Save-ScreenCrop 'settings.png' $b.Left $b.Top ($b.Right - $b.Left) ($b.Bottom - $b.Top)
     Test-ScaledSettings $settings
+    Test-SettingsSaveRecovery $settings
     Test-IdlePreviewPlacement $settings
     $windowPattern = $settings.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
     $windowPattern.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Minimized)

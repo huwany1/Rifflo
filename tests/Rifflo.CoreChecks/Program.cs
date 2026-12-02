@@ -26,6 +26,7 @@ var tests = new (string Name, Action Check)[]
     ("Opt-in audio ownership evidence preserves matcher decisions and bounds the snapshot", AudioOwnershipChecks.OwnershipEvidence),
     ("Audio ownership diagnostics carry current request evidence and stay absent when off", () => AudioMonitorChecks.OwnershipDiagnostics().GetAwaiter().GetResult()),
     ("Explicit mute and output topology changes revoke and reconnect capture", () => AudioMonitorChecks.MutingAndTopology().GetAwaiter().GetResult()),
+    ("Device notifications preserve capture until a change to active outputs is confirmed", () => AudioMonitorChecks.RenderTopologyNotifications().GetAwaiter().GetResult()),
     ("Source ambiguity and explicit capture failures fall back and recover", () => AudioMonitorChecks.FailedMatchAndCapture().GetAwaiter().GetResult()),
     ("A blocked matcher times out without blocking a new source or leaking its result", () => AudioMonitorChecks.BlockedMatchAndReplacement().GetAwaiter().GetResult()),
     ("A still-blocked matcher allows bounded recovery of the same source", () => AudioMonitorChecks.BlockedMatchSameSource().GetAwaiter().GetResult()),

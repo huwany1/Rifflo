@@ -54,6 +54,8 @@ Rifflo 从 Windows 系统媒体会话读取歌曲信息。播放器需要向系�
 
 应用使用 C#、WPF 和 NAudio。[应用源码](src/Rifflo) · [测试项目](tests) · [桌面验证脚本](scripts)
 
+如何按改动范围选择检查、记录验证结果和提交变更，见[贡献指南](CONTRIBUTING.md)。
+
 ### 从源码构建
 
 在 Windows 11 x64 上，进入包含 `global.json` 的仓库根目录并打开 PowerShell。构建需要 **.NET SDK 10.0.404**，可用 `dotnet --version` 核对。

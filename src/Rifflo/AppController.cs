@@ -12,8 +12,9 @@ namespace Rifflo;
 
 internal sealed class AppController : IDisposable
 {
+    private const int SettingsSaveDelayMilliseconds = 350;
     private readonly App _application;
-    private readonly SettingsStore _store = SettingsStore.ForCurrentUser();
+    private readonly SettingsStore _store;
     private readonly MediaMonitor _media;
     private readonly AudioMonitor _audio;
     private readonly OverlayFrameClock _frames = new();
@@ -56,9 +57,10 @@ internal sealed class AppController : IDisposable
     private bool _audioFailed;
     private bool _disposed;
 
-    public AppController(App application, string trayName, string? testMediaPrefix)
+    public AppController(App application, string trayName, string? testMediaPrefix, SettingsStore store)
     {
         _application = application;
+        _store = store;
         _media = new MediaMonitor { TestSourcePrefix = testMediaPrefix };
         _audio = new AudioMonitor(collectDiagnostics: _diagnostics is not null || _eventTrace is not null,
             collectOwnershipEvidence: _diagnostics is not null);
@@ -71,12 +73,13 @@ internal sealed class AppController : IDisposable
         _real = new OverlayWindow(preview: false, _frames, traceFrames);
         _preview = new OverlayWindow(preview: true, _frames, traceFrames);
         _pauseTail = MakeTimer((int)OverlayPlayback.PauseDuration.TotalMilliseconds, CheckPauseTail);
-        _save = MakeTimer(350, SaveSettings);
+        _save = MakeTimer(SettingsSaveDelayMilliseconds, SaveSettings);
         _tray = new Tray(trayName, ShowSettings, TogglePositionLock, ToggleBroadcastCapture, ToggleVisibility, SetAnimationFrameRate, Quit);
         UpdateTray();
 
         _media.Changed += MediaChanged;
         _media.SourcesChanged += SourcesChanged;
+        _media.StartupFailureChanged += MediaStartupFailureChanged;
         _audio.StatusChanged += AudioStatusChanged;
         _audio.BandsAvailable += BandsAvailable;
         if (_eventTrace is not null)
@@ -203,6 +206,7 @@ internal sealed class AppController : IDisposable
         _diagnosticTimer?.Stop();
         _media.Changed -= MediaChanged;
         _media.SourcesChanged -= SourcesChanged;
+        _media.StartupFailureChanged -= MediaStartupFailureChanged;
         _audio.StatusChanged -= AudioStatusChanged;
         _audio.BandsAvailable -= BandsAvailable;
         _audio.CancelBandWait();
@@ -233,11 +237,19 @@ internal sealed class AppController : IDisposable
         {
             Debug.WriteLine(error);
             if (!_disposed)
-            {
-                _mediaFailed = true;
-                UpdateStatus();
-            }
+                SetMediaFailed(true);
         }
+    }
+
+    private void MediaStartupFailureChanged(bool failed) => FromWorker(() => SetMediaFailed(failed));
+
+    private void SetMediaFailed(bool failed)
+    {
+        if (_mediaFailed == failed)
+            return;
+
+        _mediaFailed = failed;
+        UpdateStatus();
     }
 
     private void FromWorker(Action action)
@@ -633,7 +645,10 @@ internal sealed class AppController : IDisposable
         if (broadcastChanged || obsChanged)
             SaveSettings();
         else
+        {
+            _save.Interval = TimeSpan.FromMilliseconds(SettingsSaveDelayMilliseconds);
             _save.Start();
+        }
         if (otherSettingsChanged || broadcastChanged || obsChanged)
             Refresh();
         else
@@ -812,6 +827,11 @@ internal sealed class AppController : IDisposable
         _saveSucceeded = _store.Save(_settings);
         _needsSave = !_saveSucceeded;
         _settingsWindow?.SetSaveStatus(_saveSucceeded);
+        if (_needsSave && !_disposed)
+        {
+            _save.Interval = TimeSpan.FromSeconds(2);
+            _save.Start();
+        }
     }
 
     private void TraceTrack(string kind, TrackState state) => _eventTrace?.Write(new

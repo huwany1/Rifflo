@@ -8,21 +8,21 @@ internal sealed class AudioEndpointSessions : IDisposable
 {
     private readonly MMDeviceEnumerator enumerator = new();
     private readonly MMDeviceNotificationClient changes;
-    private readonly Action sessionChanged;
-    private readonly Action topologyChanged;
+    private readonly Action<AudioSourceChange> changed;
     private readonly List<DeviceSessions> devices = [];
+    private HashSet<string> activeOutputs = new(StringComparer.Ordinal);
+    private int endpointListChanged;
 
-    public AudioEndpointSessions(Action sessionChanged, Action topologyChanged)
+    public AudioEndpointSessions(Action<AudioSourceChange> changed)
     {
-        this.sessionChanged = sessionChanged;
-        this.topologyChanged = topologyChanged;
+        this.changed = changed;
         try
         {
             changes = enumerator.CreateNotificationClient(useSynchronizationContext: false);
             changes.DefaultDeviceChanged += OnDefaultChanged;
-            changes.DeviceStateChanged += OnDeviceChanged;
-            changes.DeviceAdded += OnDeviceChanged;
-            changes.DeviceRemoved += OnDeviceChanged;
+            changes.DeviceStateChanged += OnDeviceStateChanged;
+            changes.DeviceAdded += OnDeviceAdded;
+            changes.DeviceRemoved += OnDeviceRemoved;
         }
         catch
         {
@@ -35,12 +35,29 @@ internal sealed class AudioEndpointSessions : IDisposable
     {
         ClearDevices();
         using var endpoints = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+        var nextOutputs = new HashSet<string>(StringComparer.Ordinal);
         foreach (var endpoint in endpoints)
         {
-            var device = new DeviceSessions(endpoint, sessionChanged);
+            var device = new DeviceSessions(endpoint, () => changed(AudioSourceChange.Session));
             devices.Add(device);
+            nextOutputs.Add(device.EndpointId);
             device.Start();
         }
+        Volatile.Write(ref activeOutputs, nextOutputs);
+    }
+
+    public bool TakeEndpointListChange() => Interlocked.Exchange(ref endpointListChanged, 0) != 0;
+
+    public bool ActiveOutputsChanged()
+    {
+        using var endpoints = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+        var current = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var endpoint in endpoints)
+        {
+            using (endpoint)
+                current.Add(endpoint.ID);
+        }
+        return !activeOutputs.SetEquals(current);
     }
 
     public IReadOnlyList<ActiveAudioSession> ReadActive(bool includeLevels = false)
@@ -56,10 +73,33 @@ internal sealed class AudioEndpointSessions : IDisposable
     private void OnDefaultChanged(object? sender, DefaultDeviceChangedEventArgs args)
     {
         if (args.Flow == DataFlow.Render)
-            topologyChanged();
+            changed(AudioSourceChange.OutputTopology);
     }
 
-    private void OnDeviceChanged(object? sender, EventArgs args) => topologyChanged();
+    private void OnDeviceAdded(object? sender, DeviceNotificationEventArgs args) => QueueEndpointListCheck();
+
+    private void OnDeviceRemoved(object? sender, DeviceNotificationEventArgs args)
+    {
+        // A removed ID may no longer resolve. It can still identify an output in use.
+        if (Volatile.Read(ref activeOutputs).Contains(args.DeviceId))
+            changed(AudioSourceChange.OutputTopology);
+        else
+            QueueEndpointListCheck();
+    }
+
+    private void OnDeviceStateChanged(object? sender, DeviceStateChangedEventArgs args)
+    {
+        if (args.NewState != DeviceState.Active && Volatile.Read(ref activeOutputs).Contains(args.DeviceId))
+            changed(AudioSourceChange.OutputTopology);
+        else
+            QueueEndpointListCheck();
+    }
+
+    private void QueueEndpointListCheck()
+    {
+        Volatile.Write(ref endpointListChanged, 1);
+        changed(AudioSourceChange.EndpointList);
+    }
 
     private void ClearDevices()
     {
@@ -71,9 +111,9 @@ internal sealed class AudioEndpointSessions : IDisposable
     public void Dispose()
     {
         changes.DefaultDeviceChanged -= OnDefaultChanged;
-        changes.DeviceStateChanged -= OnDeviceChanged;
-        changes.DeviceAdded -= OnDeviceChanged;
-        changes.DeviceRemoved -= OnDeviceChanged;
+        changes.DeviceStateChanged -= OnDeviceStateChanged;
+        changes.DeviceAdded -= OnDeviceAdded;
+        changes.DeviceRemoved -= OnDeviceRemoved;
         DisposeSafely(changes);
         ClearDevices();
         DisposeSafely(enumerator);
@@ -90,7 +130,7 @@ internal sealed class AudioEndpointSessions : IDisposable
         private readonly object pendingGate = new();
         private readonly Queue<AudioSessionControl> pending = [];
         private readonly Dictionary<string, AudioSessionControl> sessions = new(StringComparer.Ordinal);
-        private readonly string endpointId = device.ID;
+        public string EndpointId { get; } = device.ID;
         private AudioSessionManager? manager;
         private AudioEndpointVolume? endpointVolume;
         private bool disposed;
@@ -174,7 +214,7 @@ internal sealed class AudioEndpointSessions : IDisposable
                     if (pid != 0)
                     {
                         bool muted = deviceMuted || session.SimpleAudioVolume.Mute || session.SimpleAudioVolume.Volume == 0;
-                        result.Add(new(pid, muted, endpointId, includeLevels ? ReadPeak(session) : null));
+                        result.Add(new(pid, muted, EndpointId, includeLevels ? ReadPeak(session) : null));
                     }
                 }
                 catch (Exception error) { Debug.WriteLine(error); }
