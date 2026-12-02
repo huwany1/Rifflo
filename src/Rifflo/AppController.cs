@@ -16,6 +16,10 @@ internal sealed class AppController : IDisposable
     private const int SettingsSaveDelayMilliseconds = 350;
     private const int InitialBroadcastRetryMilliseconds = 1000;
     private const int MaximumBroadcastRetryMilliseconds = 8000;
+    private static readonly TimeSpan TrayWorkerExitWait = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan TrayTraceExitWait = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan SessionEndWorkerExitWait = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan SessionEndTraceExitWait = TimeSpan.FromMilliseconds(250);
     private readonly App _application;
     private readonly SettingsStore _store;
     private readonly MediaMonitor _media;
@@ -63,6 +67,8 @@ internal sealed class AppController : IDisposable
     private bool _audioFailed;
     private bool _overlaysClosing;
     private bool _disposed;
+    private bool _shutdownFinished;
+    private Task? _stoppingWorkers;
 
     public AppController(App application, string trayName, string? testMediaPrefix, SettingsStore store, AppSettings settings)
     {
@@ -193,26 +199,35 @@ internal sealed class AppController : IDisposable
         _real.SetShown(false);
         _preview.SetShown(false);
         _settingsWindow?.CloseForExit();
+        try { await FinishShutdownAsync(TrayWorkerExitWait, TrayTraceExitWait); }
+        finally
+        {
+            if (!_shutdownFinished)
+            {
+                _shutdownFinished = true;
+                _application.Shutdown();
+            }
+        }
+    }
+
+    private async Task FinishShutdownAsync(TimeSpan workerWait, TimeSpan traceWait)
+    {
         var workersStopped = false;
         try
         {
-            await Task.WhenAll(_audio.DisposeAsync().AsTask(), _media.DisposeAsync().AsTask())
-                .WaitAsync(TimeSpan.FromSeconds(2));
+            _stoppingWorkers ??= Task.WhenAll(_audio.DisposeAsync().AsTask(), _media.DisposeAsync().AsTask());
+            await _stoppingWorkers.WaitAsync(workerWait).ConfigureAwait(false);
             workersStopped = true;
         }
         catch (Exception error)
         {
             Debug.WriteLine(error);
         }
-        finally
+
+        if (_eventTrace is not null)
         {
-            _eventTrace?.Write(new { Kind = "AppStopped", StopwatchTimestamp = Stopwatch.GetTimestamp(), WorkersStopped = workersStopped });
-            if (_eventTrace is not null)
-            {
-                try { await _eventTrace.StopAsync().WaitAsync(TimeSpan.FromSeconds(1)); }
-                catch (TimeoutException error) { Debug.WriteLine(error); }
-            }
-            _application.Shutdown();
+            try { await _eventTrace.StopAsync(workersStopped).WaitAsync(traceWait).ConfigureAwait(false); }
+            catch (Exception error) { Debug.WriteLine(error); }
         }
     }
 
@@ -232,13 +247,13 @@ internal sealed class AppController : IDisposable
 
     public void Dispose()
     {
-        if (StopInteraction())
-        {
-            _audio.Dispose();
-            _media.Dispose();
-            if (_eventTrace is not null)
-                _ = _eventTrace.StopAsync();
-        }
+        if (_shutdownFinished)
+            return;
+
+        StopInteraction();
+        // WPF is already exiting. Finish on worker threads within the session-end budget.
+        FinishShutdownAsync(SessionEndWorkerExitWait, SessionEndTraceExitWait).GetAwaiter().GetResult();
+        _shutdownFinished = true;
     }
 
     private bool StopInteraction()

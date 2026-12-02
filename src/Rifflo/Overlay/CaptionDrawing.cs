@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
 
@@ -11,6 +12,7 @@ internal sealed record CaptionDrawing(DrawingGroup Drawing, double Width, double
     // Bound the shaping work for one text element before handing it to WPF.
     private const int MaxTextElementLength = 64;
     private const double SeparatorPadding = 6;
+    private const int RightToLeftParagraph = 1;
     private static readonly FontFamily Family = new("Segoe UI");
 
     public static CaptionDrawing Create(string title, string artist, double fontSize, Brush color, double pixelsPerDip,
@@ -46,26 +48,45 @@ internal sealed record CaptionDrawing(DrawingGroup Drawing, double Width, double
         void AddField(string value, FontWeight weight, Brush foreground)
         {
             var typeface = new Typeface(Family, FontStyles.Normal, weight, FontStretches.Normal);
+            var rightToLeft = GetBaseDirection(value, value.Length) == RightToLeftParagraph;
+            var direction = rightToLeft ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
+            var firstRun = runs.Count;
+            var fieldWidth = 0.0;
             for (var start = 0; start < value.Length;)
             {
                 var length = GetChunkLength(value.AsSpan(start), out var replace);
                 var chunk = replace ? "\uFFFD" : value.Substring(start, length);
                 var text = new FormattedText(chunk, CultureInfo.CurrentUICulture,
-                    FlowDirection.LeftToRight, typeface, fontSize, foreground, null,
+                    direction, typeface, fontSize, foreground, null,
                     formattingMode, pixelsPerDip) { Trimming = TextTrimming.None };
 
-                runs.Add((text, advance));
-                left = Math.Min(left, advance + text.OverhangLeading);
-                right = Math.Max(right, advance + text.Width - text.OverhangTrailing);
-                advance += text.WidthIncludingTrailingWhitespace;
+                runs.Add((text, rightToLeft ? -fieldWidth : fieldWidth));
+                fieldWidth += text.WidthIncludingTrailingWhitespace;
                 var inkBottom = text.Height + text.OverhangAfter;
                 var inkTop = inkBottom - text.Extent;
                 ascent = Math.Max(ascent, text.Baseline - Math.Min(0, inkTop));
                 descent = Math.Max(descent, Math.Max(text.Height, inkBottom) - text.Baseline);
                 start += length;
             }
+
+            // WPF draws RTL runs from the right. Reserve their width before placing the field in the caption.
+            var origin = rightToLeft ? advance + fieldWidth : advance;
+            for (var index = firstRun; index < runs.Count; index++)
+            {
+                var (text, offset) = runs[index];
+                var x = origin + offset;
+                runs[index] = (text, x);
+                left = Math.Min(left, rightToLeft ? x - text.Width + text.OverhangTrailing : x + text.OverhangLeading);
+                right = Math.Max(right, rightToLeft ? x - text.OverhangLeading : x + text.Width - text.OverhangTrailing);
+            }
+            advance += fieldWidth;
         }
     }
+
+    // Windows ICU supplies the first strong Unicode direction, including supplementary characters.
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("icu.dll", EntryPoint = "ubidi_getBaseDirection", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern int GetBaseDirection(string text, int length);
 
     public CaptionDrawing MatchLayout(CaptionDrawing reference)
     {

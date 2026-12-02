@@ -52,6 +52,42 @@ internal static class AudioAuditChecks
             { State: MatchState.Ambiguous, Process: null }, "A linked Edge owner does not also own a separately identified branch.");
     }
 
+    public static void ProcessGenerationDuringClockRollback()
+    {
+        const string player = "Test.Player";
+        var parent = new ProcessIdentity(10, 0, 300, @"C:\Player\Player.exe", "", "", [player], Generation: new(100, 10));
+        var child = new ProcessIdentity(11, parent.Id, 200, parent.ImagePath, "", "", [], Generation: new(150, 11));
+        var processes = new Dictionary<uint, ProcessIdentity> { [parent.Id] = parent, [child.Id] = child };
+        ActiveAudioSession[] audio = [new(child.Id, false, "output")];
+
+        Require(parent.Generation.Predates(101) && !parent.Generation.Predates(100) &&
+            !parent.Generation.Predates(99) && !default(ProcessGeneration).Predates(101),
+            "Only known processes from before the snapshot clock tick can bind its PID.");
+        Require(AudioSourceMatcher.Match(player, processes, audio).Process == parent,
+            "After a clock rollback a child can have an earlier FILETIME than its live parent.");
+
+        processes[child.Id] = child with { CreatedAt = 350, Generation = new(100, 11) };
+        Require(AudioSourceMatcher.Match(player, processes, audio).Process == parent,
+            "Same-tick members only join the tree when the sequence and earlier FILETIME agree.");
+        processes[parent.Id] = parent with { Generation = new(100, 12) };
+        Require(AudioSourceMatcher.Match(player, processes, audio).State == MatchState.Waiting,
+            "A reused parent PID in the same tick must not tie an old audio child to the new process.");
+        processes[parent.Id] = parent with { CreatedAt = 0, Generation = default };
+        Require(AudioSourceMatcher.Match(player, processes, audio).State == MatchState.Ambiguous,
+            "A process with an unknown generation cannot establish ownership.");
+
+        var browser = parent with { ImagePath = @"C:\Apps\Edge\msedge.exe", WindowAppIds = [] };
+        processes[parent.Id] = browser;
+        processes[child.Id] = child with { ImagePath = browser.ImagePath };
+        var owner = new BrowserMediaOwner(browser.Id, browser.CreatedAt, 900, browser.ImagePath, browser.Generation);
+        owner.Renew(Stopwatch.GetTimestamp() + 30 * Stopwatch.Frequency);
+        Require(AudioSourceMatcher.Match("MSEdge", processes, audio, browserOwner: owner).Process == browser,
+            "The current Edge owner stays valid after the clock rolls back.");
+        processes[parent.Id] = browser with { Generation = new(100, 12) };
+        Require(AudioSourceMatcher.Match("MSEdge", processes, audio, browserOwner: owner).Reason == MatchReason.UnverifiedBrowserOwner,
+            "Reusing the browser PID and FILETIME cannot preserve old ownership.");
+    }
+
     private static void Require(bool result, string message)
     {
         if (!result)

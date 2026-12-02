@@ -6,6 +6,7 @@ internal sealed class PlaybackTransition
 {
     private static readonly TimeSpan Duration = TimeSpan.FromMilliseconds(TrackState.TransitionMilliseconds);
     private long? _pausedAt;
+    private long? _confirmedPauseAt;
 
     internal TrackState Current { get; private set; } = TrackState.Empty;
     internal long Generation { get; private set; }
@@ -13,9 +14,19 @@ internal sealed class PlaybackTransition
     internal bool CanHold(MediaCandidate candidate) => Current.SessionId == candidate.Id && candidate.Id != 0 &&
         (Current.IsPlaying || Current.IsTransition) && IsTemporary(candidate.State, candidate.HasTitle);
 
+    internal bool CanKeepPaused(MediaCandidate candidate, long now) => Current.SessionId == candidate.Id &&
+        candidate.State == PlayState.Paused && PauseTailRemaining(now) > TimeSpan.Zero;
+
+    internal TimeSpan PauseTailRemaining(long now) => _confirmedPauseAt is { } pausedAt
+        ? TrackState.PauseTailDuration - Stopwatch.GetElapsedTime(pausedAt, now)
+        : TimeSpan.Zero;
+
     internal TrackState Observe(TrackState next, long observedAt)
     {
         var previous = Current;
+        if (next.State != PlayState.Paused || !next.IsSameSession(previous))
+            _confirmedPauseAt = null;
+
         if (next.IsSameSession(previous) && CanHold(new(next.SessionId, next.Source, next.State, next.HasTitle)) &&
             (!previous.IsTransition || Remaining(observedAt) > TimeSpan.Zero))
         {
@@ -62,6 +73,7 @@ internal sealed class PlaybackTransition
         Current = _pausedAt is { } pausedAt
             ? Current with { IsTransition = false, AudioEligible = false, ObservedAt = pausedAt }
             : Current with { IsTransition = false, AudioEligible = false, Title = "", Artist = "", ObservedAt = now };
+        _confirmedPauseAt = _pausedAt;
         _pausedAt = null;
         return Current;
     }

@@ -39,7 +39,7 @@ internal class SignedExecutableTrust(string publisher, string country, string pr
             return false;
 
         using var handle = OpenProcess(ProcessQueryAndSynchronize, false, process.Id);
-        if (!ProcessSnapshot.IsCurrent(handle, process.CreatedAt))
+        if (!ProcessSnapshot.IsCurrent(handle, process))
             return false;
 
         // Deny writes and deletion while WinTrust and the resource reader share this handle.

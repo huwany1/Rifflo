@@ -10,6 +10,7 @@ internal sealed class PlaybackEventTrace
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly Channel<object> events = Channel.CreateUnbounded<object>(new UnboundedChannelOptions { SingleReader = true });
     private readonly Task writer;
+    private object? stoppedEvent;
 
     private PlaybackEventTrace(string path) => writer = Task.Run(() => WriteEventsAsync(path));
 
@@ -21,9 +22,11 @@ internal sealed class PlaybackEventTrace
 
     public void Write<T>(T item) where T : class => events.Writer.TryWrite(item);
 
-    public Task StopAsync()
+    public Task StopAsync(bool workersStopped)
     {
-        events.Writer.TryComplete();
+        var stopped = new { Kind = "AppStopped", StopwatchTimestamp = Stopwatch.GetTimestamp(), WorkersStopped = workersStopped };
+        if (Interlocked.CompareExchange(ref stoppedEvent, stopped, null) is null)
+            events.Writer.TryComplete();
         return writer;
     }
 
@@ -36,6 +39,8 @@ internal sealed class PlaybackEventTrace
             await using var stream = new StreamWriter(fullPath) { AutoFlush = true };
             await foreach (var item in events.Reader.ReadAllAsync().ConfigureAwait(false))
                 await stream.WriteLineAsync(JsonSerializer.Serialize(item, Json)).ConfigureAwait(false);
+            if (Volatile.Read(ref stoppedEvent) is { } stopped)
+                await stream.WriteLineAsync(JsonSerializer.Serialize(stopped, Json)).ConfigureAwait(false);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
         {

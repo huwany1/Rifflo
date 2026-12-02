@@ -50,8 +50,9 @@ internal sealed class WindowsAudioSource(Action<AudioSourceChange> changed) : IA
         token.ThrowIfCancellationRequested();
         var processes = ProcessSnapshot.Read(source, active, competition.Sources);
         token.ThrowIfCancellationRequested();
-        if (browserOwner is not null && ProcessSnapshot.ReadBrowserOwner(browserOwner.ProcessId, browserOwner.WindowHandle)?.CreatedAt
-            != browserOwner.CreatedAt)
+        if (browserOwner is not null &&
+            (ProcessSnapshot.ReadBrowserOwner(browserOwner.ProcessId, browserOwner.WindowHandle) is not { } owner ||
+                owner.CreatedAt != browserOwner.CreatedAt || owner.Generation != browserOwner.Generation))
             browserOwner.Revoke();
 
         var match = AudioSourceMatcher.Match(source, processes, active, LookupExecutableTargets, kuGouTrust.IsTrusted,

@@ -46,7 +46,7 @@ internal sealed class AudioEndpointSessions : IDisposable
                 throw;
             }
 
-            var device = new DeviceSessions(endpoint, endpointId, () => changed(AudioSourceChange.Session));
+            var device = new DeviceSessions(endpoint, endpointId, changed);
             devices.Add(device);
             device.Start();
             nextOutputs.Add(endpointId);
@@ -133,12 +133,13 @@ internal sealed class AudioEndpointSessions : IDisposable
         catch (Exception error) { Debug.WriteLine(error); }
     }
 
-    private sealed class DeviceSessions(MMDevice device, string endpointId, Action changed) : IDisposable
+    private sealed class DeviceSessions(MMDevice device, string endpointId, Action<AudioSourceChange> changed) : IDisposable
     {
         private readonly object pendingGate = new();
         private readonly Queue<AudioSessionControl> pending = [];
         private readonly Dictionary<string, (AudioSessionControl Control, SessionEvents Events)> sessions = new(StringComparer.Ordinal);
-        private readonly AudioMuteState endpointMute = new(changed);
+        private readonly AudioMuteState endpointMute = new(muted => changed(muted
+            ? AudioSourceChange.InvalidateSamples(endpointId) : AudioSourceChange.Session));
         private AudioSessionManager? manager;
         private AudioEndpointVolume? endpointVolume;
         private bool disposed;
@@ -170,7 +171,7 @@ internal sealed class AudioEndpointSessions : IDisposable
             if (wasDisposed)
                 _ = Task.Run(() => DisposeSafely(session));
             else
-                changed();
+                changed(AudioSourceChange.Session);
         }
 
         private void Register(AudioSessionControl session)
@@ -182,7 +183,7 @@ internal sealed class AudioEndpointSessions : IDisposable
                     var id = session.GetSessionInstanceIdentifier;
                     if (!sessions.ContainsKey(id))
                     {
-                        sessions.Add(id, (session, new SessionEvents(changed)));
+                        sessions.Add(id, (session, new SessionEvents(changed, AudioSourceChange.InvalidateSamples(endpointId, id))));
                         return;
                     }
                 }
@@ -227,7 +228,7 @@ internal sealed class AudioEndpointSessions : IDisposable
                     uint pid = session.GetProcessID;
                     if (pid != 0)
                         result.Add(new(pid, deviceMuted ? true : ReadSessionMute(session, events.Mute), endpointId,
-                            includeLevels ? ReadPeak(session) : null));
+                            includeLevels ? ReadPeak(session) : null, id));
                 }
                 catch (Exception error) { Debug.WriteLine(error); }
             }
@@ -282,12 +283,13 @@ internal sealed class AudioEndpointSessions : IDisposable
             endpointMute.Notify(data.MasterVolume, data.Muted);
     }
 
-    private sealed class SessionEvents(Action changed) : IAudioSessionEventsHandler
+    private sealed class SessionEvents(Action<AudioSourceChange> changed, AudioSourceChange invalidation) : IAudioSessionEventsHandler
     {
-        public AudioMuteState Mute { get; } = new(changed);
+        public AudioMuteState Mute { get; } = new(muted => changed(muted ? invalidation : AudioSourceChange.Session));
         public void OnVolumeChanged(float volume, bool isMuted) => Mute.Notify(volume, isMuted);
-        public void OnStateChanged(AudioSessionState state) => changed();
-        public void OnSessionDisconnected(AudioSessionDisconnectReason reason) => changed();
+        public void OnStateChanged(AudioSessionState state) =>
+            changed(state == AudioSessionState.AudioSessionStateActive ? AudioSourceChange.Session : invalidation);
+        public void OnSessionDisconnected(AudioSessionDisconnectReason reason) => changed(invalidation);
         public void OnDisplayNameChanged(string displayName) { }
         public void OnIconPathChanged(string iconPath) { }
         public void OnChannelVolumeChanged(uint channelCount, IntPtr newVolumes, uint channelIndex) { }

@@ -15,7 +15,16 @@ internal sealed record AudioTiming(int MatchGrace, int ActivationTimeout, int Fi
 internal sealed record AudioObservation(AudioMatch Match, IReadOnlyList<ActiveAudioSession> Sessions,
     AudioOwnershipEvidence? OwnershipEvidence = null, bool TopologyChanged = false);
 
-internal enum AudioSourceChange { Session, EndpointList, OutputTopology }
+internal enum AudioSourceChangeKind { Session, EndpointList, OutputTopology }
+
+internal readonly record struct AudioSourceChange(AudioSourceChangeKind Kind, string? EndpointId = null, string? SessionId = null)
+{
+    public static AudioSourceChange Session { get; } = new(AudioSourceChangeKind.Session);
+    public static AudioSourceChange EndpointList { get; } = new(AudioSourceChangeKind.EndpointList);
+    public static AudioSourceChange OutputTopology { get; } = new(AudioSourceChangeKind.OutputTopology);
+    public static AudioSourceChange InvalidateSamples(string endpointId, string? sessionId = null) =>
+        new(AudioSourceChangeKind.Session, endpointId, sessionId);
+}
 
 internal interface IAudioSource : IDisposable
 {
@@ -249,21 +258,24 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
         Notify();
     }
 
-    private bool Approve(Request request, Capture capture, long evidence, int topology)
+    private bool Approve(Request request, Capture capture, IReadOnlyList<ActiveAudioSession> sessions, long evidence, int topology)
     {
         lock (gate)
         {
             if (!request.IsCurrent || request.Evidence != evidence || request.Topology != topology)
                 return false;
 
-            if (request.Transition is not { } transition)
-                return capture.Approve(evidence);
-            if (transition.PlayingAt == 0 || Stopwatch.GetTimestamp() >= transition.Deadline || !capture.IsAlive)
+            var transition = request.Transition;
+            if (transition is not null &&
+                (transition.PlayingAt == 0 || Stopwatch.GetTimestamp() >= transition.Deadline || !capture.IsAlive))
                 return false;
 
-            if (!capture.Approve(evidence, transition.PlayingAt))
+            if (!capture.Approve(evidence, sessions, transition?.PlayingAt ?? 0))
                 return false;
-            request.CompleteTransition();
+
+            request.ApprovedCapture = capture;
+            if (transition is not null)
+                request.CompleteTransition();
             return true;
         }
     }
@@ -392,6 +404,8 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
             if (!request.IsCurrent || request.Transition is not null)
                 return;
 
+            if (capture is null)
+                request.ApprovedCapture = null;
             var status = new AudioCaptureStatus(state, reason, capture is not null, request.Source, request.Generation);
             changed = view.Status != status;
             Volatile.Write(ref view, new(status, capture, observation));
@@ -485,6 +499,8 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
         public long EndpointNotification => Volatile.Read(ref endpointNotification);
         public int Topology => Volatile.Read(ref topology);
         public TrackTransition? Transition => Volatile.Read(ref transition);
+        // Audio callbacks can arrive after approval but before the capture is published.
+        public Capture? ApprovedCapture { get; set; }
 
         public void SetTransition(TrackTransition next)
         {
@@ -511,16 +527,19 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
 
                 // Generic endpoint events can refer to input devices. Wait for the output
                 // inventory before invalidating sample approval.
-                if (change == AudioSourceChange.EndpointList)
+                if (change.Kind == AudioSourceChangeKind.EndpointList)
                     Interlocked.Increment(ref endpointNotification);
                 else
                 {
                     Interlocked.Increment(ref evidence);
-                    if (change == AudioSourceChange.OutputTopology)
+                    if (change.Kind == AudioSourceChangeKind.OutputTopology)
                         Interlocked.Increment(ref topology);
+                    // A mute or inactivity can start and end before the next inspection.
+                    if (ApprovedCapture is { } approved && approved.IncludesInvalidation(change))
+                        approved.SuspendSamples(Stopwatch.GetTimestamp());
                 }
             }
-            if (change == AudioSourceChange.OutputTopology)
+            if (change.Kind == AudioSourceChangeKind.OutputTopology)
                 Owner.CancelTransition(this);
             Signal();
         }
@@ -779,7 +798,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
                 }
             }
 
-            if (!owner.Approve(request, capture, evidence, topology))
+            if (!owner.Approve(request, capture, match.Sessions ?? [], evidence, topology))
                 return;
             nextMatch = Environment.TickCount64 + timing.IdentityInterval;
             Publish();
@@ -1009,7 +1028,9 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
         private long approvedEpoch = -1;
         private long lastPacket = long.MinValue;
         private long discardBefore;
+        private long samplesInvalidatedAt;
         private long resetWindow;
+        private IReadOnlyList<ActiveAudioSession> matchedSessions = [];
         private bool samplesSuspended;
         private bool awaitFreshTimestamp;
         private bool firstPacket;
@@ -1054,11 +1075,16 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
             ReferenceEquals(browserOwner, match.BrowserOwner) &&
             SameInstance(instance, match.Instance ?? target) && EndpointIds.SequenceEqual(match.EndpointIds ?? [], StringComparer.Ordinal);
 
+        public bool IncludesInvalidation(AudioSourceChange change) => change.EndpointId is { } endpoint &&
+            (change.SessionId is { } session
+                ? matchedSessions.Any(route => route.EndpointId == endpoint && route.SessionId == session)
+                : EndpointIds.Contains(endpoint, StringComparer.Ordinal));
+
         private static bool SameInstance(ProcessIdentity left, ProcessIdentity right) =>
-            left.Id == right.Id && left.CreatedAt == right.CreatedAt &&
+            left.Id == right.Id && left.CreatedAt == right.CreatedAt && left.Generation == right.Generation &&
             string.Equals(left.ImagePath, right.ImagePath, StringComparison.OrdinalIgnoreCase);
 
-        public bool Approve(long evidence, long playingAt = 0)
+        public bool Approve(long evidence, IReadOnlyList<ActiveAudioSession> sessions, long playingAt)
         {
             lock (packetGate)
             {
@@ -1067,12 +1093,14 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
                 if (playingAt != 0 || samplesSuspended)
                 {
                     // Confirm that the recorder has caught up after releasing the previous samples.
-                    discardBefore = playingAt != 0 ? playingAt : Stopwatch.GetTimestamp();
+                    discardBefore = playingAt != 0 && playingAt >= samplesInvalidatedAt ? playingAt : Stopwatch.GetTimestamp();
+                    samplesInvalidatedAt = 0;
                     awaitFreshTimestamp = true;
                     samplesSuspended = false;
                 }
                 if (playingAt != 0)
                     owner.EmitTrace("AudioResumeVerified", this);
+                matchedSessions = sessions;
                 Volatile.Write(ref approvedEpoch, evidence);
                 return true;
             }
@@ -1082,6 +1110,10 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
         {
             lock (packetGate)
             {
+                if (stopped != 0)
+                    return;
+                if (!forTransition)
+                    samplesInvalidatedAt = now;
                 if (!forTransition && approvedEpoch == -1)
                     return;
 

@@ -10,12 +10,12 @@ $ErrorActionPreference = 'Stop'
 $Repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $Repo 'scripts\Rifflo.Verification.Helpers.ps1')
 $Mode = 'Edge'
-$release = (Resolve-Path -LiteralPath $PublishDirectory).Path
+$release = Resolve-VerificationFilePath $PublishDirectory
 $script:exe = Join-Path $release 'Rifflo.exe'
 $null = Assert-RiffloLaunchShell $script:exe
 $Sdk = Join-Path $Repo '.tools\dotnet\dotnet.exe'
 if (!(Test-Path -LiteralPath $Sdk)) { $Sdk = (Get-Command dotnet).Source }
-$EvidenceDirectory = [IO.Path]::GetFullPath($EvidenceDirectory)
+$EvidenceDirectory = Resolve-VerificationFilePath $EvidenceDirectory
 New-Item -ItemType Directory -Path $EvidenceDirectory -Force | Out-Null
 Remove-Item -LiteralPath (Join-Path $EvidenceDirectory 'error.json'), (Join-Path $EvidenceDirectory 'environment-limit.json') -ErrorAction SilentlyContinue
 $script:ownedProcesses = [System.Collections.Generic.List[Diagnostics.Process]]::new()
@@ -72,9 +72,9 @@ function Read-Phase([string]$Name, [object]$LowPage, [object]$HighPage) {
     $settle = [Diagnostics.Stopwatch]::StartNew()
     do {
         $frame = Get-Diagnostics
-        if ($frame -and $frame.unixTimeMs -gt $previous) {
+        if ($frame -and $frame.stopwatchTimestamp -gt $previous) {
             $transitionSamples.Add([pscustomobject]@{ phase = $Name; rifflo = $frame })
-            $previous = $frame.unixTimeMs
+            $previous = $frame.stopwatchTimestamp
         }
         Start-Sleep -Milliseconds 125
     } while ($settle.ElapsedMilliseconds -lt 2500)
@@ -87,7 +87,9 @@ function Read-Phase([string]$Name, [object]$LowPage, [object]$HighPage) {
         $gsm = @((Get-PlaybackSessions).sessions | Where-Object { $_.title -in 'Rifflo Edge 200 Hz', 'Rifflo Edge 6000 Hz' })
         $audio = Get-AudioSessions
         $item = [pscustomobject]@{
-            phase = $Name; unixTimeMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); browserTree = $tree
+            phase = $Name; browserTree = $tree
+            stopwatchTimestamp = [Diagnostics.Stopwatch]::GetTimestamp()
+            unixTimeMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
             lowPage = $low; highPage = $high; gsm = $gsm; endpoint = $audio.endpointId
             treeAudio = @($audio.sessions | Where-Object { $_.pid -in $tree }); rifflo = Get-Diagnostics
         }
@@ -148,6 +150,7 @@ try {
     $releaseHashes = Get-RiffloReleaseHashes $script:exe
     Save-Evidence 'environment.json' @{
         osVersion = [Environment]::OSVersion.VersionString; browserVersion = (Get-Item -LiteralPath $edgePath).VersionInfo.ProductVersion
+        stopwatchFrequency = [Diagnostics.Stopwatch]::Frequency
         exe = $script:exe; exeHash = $releaseHashes.executable; dllHash = $releaseHashes.dll
         browserRootPid = $browser.Id; rawProbePid = $probe.Id; riffloPid = $script:rifflo.Id; selectedAumid = $selected.sourceAppUserModelId; baseline = $baseline
     }
@@ -182,15 +185,18 @@ try {
     Save-Evidence 'restored.json' $restored
 
     $rawSamples = @(Get-Content -LiteralPath $raw | ForEach-Object { $_ | ConvertFrom-Json })
+    if (@($rawSamples | Where-Object { $_.stopwatchFrequency -ne [Diagnostics.Stopwatch]::Frequency }).Count -gt 0) {
+        throw 'The browser audio probe and verification shell use different stopwatch frequencies.'
+    }
     $summary = @(foreach ($phase in $samples | Group-Object phase) {
-        $first = $phase.Group[0].unixTimeMs
-        $last = $phase.Group[-1].unixTimeMs
-        $rawPhase = @($rawSamples | Where-Object { $_.unixTimeMs -ge $first -and $_.unixTimeMs -le $last })
+        $first = $phase.Group[0].stopwatchTimestamp
+        $last = $phase.Group[-1].stopwatchTimestamp
+        $rawPhase = @($rawSamples | Where-Object { $_.stopwatchTimestamp -ge $first -and $_.stopwatchTimestamp -le $last })
         $liveLow = @($phase.Group | Where-Object { $_.rifflo.source -eq $selected.sourceAppUserModelId -and $_.rifflo.spectrumMode -eq 'Live' })
         [pscustomobject]@{
             phase = $phase.Name; samples = $phase.Count; rawSamples = $rawPhase.Count
-            rawLowMean = ($rawPhase.lowAmplitude | Measure-Object -Average).Average
-            rawHighMean = ($rawPhase.highAmplitude | Measure-Object -Average).Average
+            rawLowMean = if ($rawPhase.Count) { ($rawPhase.lowAmplitude | Measure-Object -Average).Average }
+            rawHighMean = if ($rawPhase.Count) { ($rawPhase.highAmplitude | Measure-Object -Average).Average }
             rawBothAudibleSamples = @($rawPhase | Where-Object { $_.lowAmplitude -gt 0.002 -and $_.highAmplitude -gt 0.002 }).Count
             bothPagesAdvancing = ($phase.Group[-1].lowPage['time'] -ne $phase.Group[0].lowPage['time']) -and $phase.Group[0].highPage -and
                 ($phase.Group[-1].highPage['time'] -ne $phase.Group[0].highPage['time'])

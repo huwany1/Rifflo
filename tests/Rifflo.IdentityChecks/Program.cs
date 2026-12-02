@@ -10,6 +10,10 @@ using var identity = WindowsIdentity.GetCurrent();
 Console.WriteLine($"Windows {Environment.OSVersion.Version}, x64={Environment.Is64BitProcess}, " +
     $"elevated administrator={new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)}");
 
+CheckProcessSnapshot();
+if (args is ["--process-snapshot"])
+    return;
+
 var registrations = new WindowsAppRegistration();
 var targets = registrations.GetExecutableTargets(source);
 Require(targets.All(path => Path.IsPathFullyQualified(path) && File.Exists(path)) &&
@@ -101,6 +105,59 @@ finally
     File.Delete(originalName);
     File.Delete(movedName);
     Directory.Delete(probeDirectory);
+}
+
+static void CheckProcessSnapshot()
+{
+    uint selfPid = (uint)Environment.ProcessId;
+    var self = Read(selfPid);
+    Require(self.Generation.IsKnown && self.CreatedAt > DateTime.UtcNow.AddHours(-2).ToFileTimeUtc(),
+        "The real fixture must expose a process generation even when a hypothetical rollback is earlier than its FILETIME.");
+
+    var sameProcess = Read(selfPid);
+    Require(self == sameProcess || (self.CreatedAt == sameProcess.CreatedAt && self.Generation == sameProcess.Generation),
+        "Repeat snapshots must find the same generation.");
+    using var verified = ProcessSnapshot.OpenVerified(self);
+    using var stale = ProcessSnapshot.OpenVerified(self with { CreatedAt = self.CreatedAt - 1 });
+    using var reused = ProcessSnapshot.OpenVerified(self with { Generation = self.Generation with { Sequence = self.Generation.Sequence + 1 } });
+    using var unknown = ProcessSnapshot.OpenVerified(self with { Generation = default });
+    Require(!verified.IsInvalid && stale.IsInvalid && reused.IsInvalid && unknown.IsInvalid,
+        "A fresh handle must confirm the snapshotted PID and generation, even when wall time matches.");
+
+    using var child = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /q /c set /p riffloIdentityCheck=")
+    {
+        CreateNoWindow = true,
+        UseShellExecute = false,
+        RedirectStandardInput = true
+    }) ?? throw new InvalidOperationException("Could not start the process identity fixture.");
+    try
+    {
+        uint childPid = (uint)child.Id;
+        ProcessIdentity? childIdentity = null;
+        Require(SpinWait.SpinUntil(() =>
+        {
+            var observed = ProcessSnapshot.Read("", [new(childPid, false)]);
+            return observed.TryGetValue(childPid, out childIdentity) && childIdentity.Generation.IsKnown;
+        }, TimeSpan.FromSeconds(5)), "A waiting child must be verifiable after its creation tick.");
+        Require(childIdentity!.ParentId == selfPid && self.StartsBefore(childIdentity),
+            "The real child must belong to the current process generation.");
+
+        // Keep its handle open after exit so the same PID cannot refer to a replacement.
+        using var childHandle = ProcessSnapshot.OpenVerified(childIdentity);
+        Require(!childHandle.IsInvalid, "The running child must validate.");
+        child.StandardInput.Close();
+        Require(child.WaitForExit(5000), "The fixture must exit after its input closes.");
+        using var exited = ProcessSnapshot.OpenVerified(childIdentity);
+        Require(exited.IsInvalid, "A terminated process cannot validate while its original PID is still held.");
+    }
+    finally
+    {
+        child.StandardInput.Close();
+        child.WaitForExit(5000);
+    }
+    Console.WriteLine("Process snapshots verified boot-relative generation stability, ancestry, and rejection of stale, reused, unknown, and exited identities.");
+
+    static ProcessIdentity Read(uint pid) => ProcessSnapshot.Read("", [new(pid, false)])[pid];
 }
 
 static void ChangeProductName(byte[] image)

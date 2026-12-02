@@ -20,6 +20,8 @@ internal static class SettingsInstanceIdentityChecks
                     "An ordinary case-insensitive alias must activate the default profile.");
             }
 
+            CheckOrdinaryCaseFolding(temporary.FullName, ordinary);
+
             var sensitive = Directory.CreateDirectory(Path.Join(temporary.FullName, "Sensitive")).FullName;
             if (!SetCaseSensitivity(sensitive, enabled: true))
             {
@@ -65,6 +67,42 @@ internal static class SettingsInstanceIdentityChecks
         {
             temporary.Delete(recursive: true);
         }
+    }
+
+    private static void CheckOrdinaryCaseFolding(string directory, string defaultPath)
+    {
+        var names = new (string First, string Second)[]
+        {
+            ("Profile.json", "profile.json"),
+            ("Ω.json", "ω.json"),
+            ("σ.json", "ς.json"),
+            ("\U00010428.json", "\U00010400.json"),
+            (@"Nested\Profile.json", @"nested\profile.json"),
+            (@"σ\Profile.json", @"ς\profile.json")
+        };
+        foreach (var (first, second) in names)
+        {
+            var firstPath = Path.Join(directory, first);
+            var secondPath = Path.Join(directory, second);
+            var firstName = SettingsInstanceIdentity.Get(firstPath, defaultPath).Name;
+            var secondName = SettingsInstanceIdentity.Get(secondPath, defaultPath).Name;
+            var firstStore = new SettingsStore(firstPath);
+            var secondStore = new SettingsStore(secondPath);
+            var firstSettings = AppSettings.Defaults with { FontSize = 25 };
+            var secondSettings = AppSettings.Defaults with { FontSize = 31 };
+
+            Require(firstStore.Save(firstSettings), $"Could not create the settings profile {first}.");
+            var aliases = File.Exists(secondPath);
+            Require(secondStore.Save(secondSettings) && secondStore.Load() == secondSettings &&
+                firstStore.Load() == (aliases ? secondSettings : firstSettings),
+                $"Could not independently verify the on-disk relationship between {first} and {second}.");
+            Require((firstName == secondName) == aliases &&
+                SettingsInstanceIdentity.Get(firstPath, defaultPath).Name == firstName &&
+                SettingsInstanceIdentity.Get(secondPath, defaultPath).Name == secondName,
+                $"The instance names for {first} and {second} must match the filesystem before and after saving.");
+        }
+
+        Console.WriteLine("PASS  ASCII and Unicode settings instance names match filesystem aliases before and after saving");
     }
 
     private static bool SetCaseSensitivity(string path, bool enabled)

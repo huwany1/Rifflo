@@ -47,6 +47,7 @@ try
         {
             output.WriteLine(JsonSerializer.Serialize(new
             {
+                stopwatchTimestamp = Stopwatch.GetTimestamp(), stopwatchFrequency = Stopwatch.Frequency,
                 unixTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), rootPid = target.Id, packets,
                 lowAmplitude, highAmplitude
             }, probeOptions));

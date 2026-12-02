@@ -14,6 +14,7 @@ var tests = new (string Name, Action Check)[]
     ("Private Edge session enumeration rejects blank or partial source reads", AudioOwnershipChecks.PrivateEdgeSourceRequiresCompleteRead),
     ("AUMIDs sharing a process or executable are gated; disjoint verified trees can capture", AudioOwnershipChecks.ProcessOwnership),
     ("Audio ownership rejects a separately identified intermediate process while accepting ordinary helpers", AudioAuditChecks.IntermediateOwnership),
+    ("Process creation evidence survives a clock rollback while rejecting earlier generations", AudioAuditChecks.ProcessGenerationDuringClockRollback),
     ("Generic Edge metadata never borrows audio from an unbound simultaneous instance", AudioOwnershipChecks.GenericEdgeCannotBorrowUnboundAudio),
     ("A live Edge owner binds its quieter tree and rejects stale, muted and shared ownership", AudioOwnershipChecks.GenericEdgeFollowsVerifiedBrowserOwner),
     ("Shell-registered KuGou matches custom paths, upgrades, and restarted processes", CheckRegisteredKuGou),

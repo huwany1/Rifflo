@@ -5,7 +5,7 @@ namespace Rifflo.Overlay;
 
 internal readonly record struct OverlayPlayback(bool ShowReal, bool ShowPreview)
 {
-    internal static readonly TimeSpan PauseDuration = TimeSpan.FromSeconds(2);
+    internal static readonly TimeSpan PauseDuration = TrackState.PauseTailDuration;
 
     internal static TimeSpan PauseRemaining(long pausedAt, long now) => PauseDuration - Stopwatch.GetElapsedTime(pausedAt, now);
 

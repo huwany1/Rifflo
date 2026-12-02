@@ -42,6 +42,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     private SessionManager? manager;
     private Task? worker;
     private Timer? transitionTimer;
+    private Timer? pauseHandoffTimer;
     private Timer? browserProbeTimer;
     private BrowserProbeAttempt? browserProbeAttempt;
     private Session? browserSession;
@@ -125,6 +126,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         finally
         {
             transitionTimer?.Dispose();
+            StopPauseHandoffTimer();
             browserProbeTimer?.Dispose();
             InvalidateBrowserOwner();
             DetachSessions();
@@ -719,7 +721,9 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         }
 
         var candidates = sessions.Values.Select(session => session.Candidate).ToArray();
-        var held = candidates.FirstOrDefault(transition.CanHold);
+        // An inactive Windows current session must not cut short the displayed player's pause tail.
+        var held = candidates.FirstOrDefault(candidate => transition.CanHold(candidate) ||
+            transition.CanKeepPaused(candidate, observedAt));
         var selected = MediaSelection.Pick(candidates, PreferredSource, currentId, selectedId, held.Id);
         selectedId = selected?.Id;
 
@@ -748,6 +752,10 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             ScheduleTransition(transition.Generation);
         else if (previous.IsTransition && !next.IsTransition)
             StopTransitionTimer();
+        if (transition.PauseTailRemaining(observedAt) > TimeSpan.Zero)
+            SchedulePauseHandoff();
+        else
+            StopPauseHandoffTimer();
         Publish(next);
     }
 
@@ -854,11 +862,11 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
                 // The caption and process come from this one native media row.
                 // Agreement with the public caption only checks consistency.
                 if (browserOwner is not { IsCurrent: true } owner || owner.ProcessId != playback.ProcessId ||
-                    owner.CreatedAt != playback.CreatedAt || owner.WindowHandle != playback.WindowHandle ||
+                    owner.CreatedAt != playback.CreatedAt || owner.Generation != playback.Generation || owner.WindowHandle != playback.WindowHandle ||
                     !string.Equals(owner.ImagePath, playback.ImagePath, StringComparison.OrdinalIgnoreCase))
                 {
                     RevokeBrowserOwner();
-                    browserOwner = new(playback.ProcessId, playback.CreatedAt, playback.WindowHandle, playback.ImagePath);
+                    browserOwner = new(playback.ProcessId, playback.CreatedAt, playback.WindowHandle, playback.ImagePath, playback.Generation);
                     nextBrowserProbeAt = Environment.TickCount64 + BrowserProbeInterval;
                 }
 
@@ -969,6 +977,31 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         }
         else
             ScheduleTransition(generation);
+    }
+
+    private void SchedulePauseHandoff()
+    {
+        if (pauseHandoffTimer is not null)
+            return;
+
+        var remaining = transition.PauseTailRemaining(Stopwatch.GetTimestamp());
+        var due = TimeSpan.FromMilliseconds(Math.Max(1, Math.Ceiling(remaining.TotalMilliseconds)));
+        Timer? handoff = null;
+        handoff = new Timer(_ => PostTimed(observedAt =>
+        {
+            if (!ReferenceEquals(pauseHandoffTimer, handoff))
+                return;
+
+            StopPauseHandoffTimer();
+            PublishSelection(observedAt);
+        }), null, due, Timeout.InfiniteTimeSpan);
+        pauseHandoffTimer = handoff;
+    }
+
+    private void StopPauseHandoffTimer()
+    {
+        pauseHandoffTimer?.Dispose();
+        pauseHandoffTimer = null;
     }
 
     private void Publish(TrackState next)

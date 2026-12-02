@@ -104,9 +104,9 @@ async function connect() {
     const connection = new WebSocket("ws://" + location.host + "/frames");
     socket = connection;
     connection.binaryType = "arraybuffer";
-    lastMessage = Date.now();
+    lastMessage = performance.now();
     watchdog = setInterval(() => {
-        if (Date.now() - lastMessage > 4000) disconnect(connection);
+        if (performance.now() - lastMessage > 4000) disconnect(connection);
     }, 500);
 
     connection.onopen = () => {
@@ -120,7 +120,7 @@ async function connect() {
             disconnect(connection);
             return;
         }
-        lastMessage = Date.now();
+        lastMessage = performance.now();
         connection.send("ack");
         // A healthy connection can outlast several failures to install the offline shell.
         registerOfflineShell();

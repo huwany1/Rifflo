@@ -25,6 +25,7 @@ var tests = new (string Name, Func<Task> Check)[]
     ("An unnamed Edge competitor is reevaluated after pause or source recovery", SessionRecoveryChecks.ReclassifyUnidentifiedEdgeCompetitor),
     ("Removing a media session stops its recovery attempts", SessionRecoveryChecks.RemovedSessionStopsRecovery),
     ("Playback retention expiry selects an already paused current session", CheckTransitionExpiryReselects),
+    ("A different inactive player cannot truncate the original player's pause tail", SessionRecoveryChecks.PreservePauseTailAcrossCurrentChanges),
     ("Metadata notifications share a read limit and recover the latest caption", () => CheckMetadataNotificationCapacity(MetadataNotificationEnd.Recover)),
     ("Deferred metadata notifications cannot restart a disconnected session", () => CheckMetadataNotificationCapacity(MetadataNotificationEnd.Disconnect)),
     ("Deferred metadata notifications cannot restart after disposal", () => CheckMetadataNotificationCapacity(MetadataNotificationEnd.Dispose)),

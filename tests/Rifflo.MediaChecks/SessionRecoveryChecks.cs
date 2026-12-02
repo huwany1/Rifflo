@@ -260,6 +260,62 @@ internal static class SessionRecoveryChecks
             "Recovery should replace the anonymous competitor with the explicit same-source restriction.");
     }
 
+    internal static async Task PreservePauseTailAcrossCurrentChanges()
+    {
+        var playing = new Session("Playing track", "Playing.Player");
+        var paused = new Session("Paused track", "Paused.Player") { Status = PlaybackStatus.Paused };
+        await using var fixture = new Fixture(playing, paused);
+        await fixture.Start();
+        await fixture.WaitFor(state => state.IsPlaying && state.Source == "Playing.Player");
+
+        fixture.SessionManager.ChangeCurrent(paused);
+        playing.Status = PlaybackStatus.Paused;
+        playing.NotifyPlayback();
+        await fixture.WaitFor(state => state.IsTransition && state.Source == "Playing.Player");
+        var firstPausedAt = fixture.State.ObservedAt;
+        await fixture.WaitFor(state => !state.IsTransition);
+        Require(fixture.State is { Source: "Playing.Player", Title: "Playing track", State: PlayState.Paused, AudioEligible: false } &&
+            fixture.State.ObservedAt == firstPausedAt, "Confirm the pause on the displayed source and keep its first timestamp.");
+
+        fixture.Monitor.PreferredSource = "Paused.Player";
+        var preferenceApplied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.SessionManager.GetCurrent = () =>
+        {
+            preferenceApplied.TrySetResult();
+            return paused;
+        };
+        fixture.SessionManager.ChangeCurrent(paused);
+        await preferenceApplied.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Require(fixture.State.Source == "Playing.Player", "Preferring an inactive source cannot cut the pause tail short.");
+
+        await fixture.WaitFor(state => state is { Source: "Paused.Player", State: PlayState.Paused });
+        var handoffElapsed = Stopwatch.GetElapsedTime(firstPausedAt, fixture.State.ObservedAt);
+        Require(handoffElapsed >= TrackState.PauseTailDuration && handoffElapsed < TimeSpan.FromSeconds(3),
+            "Restore the normal selection after the original pause tail without starting a second tail.");
+
+        playing.Status = PlaybackStatus.Playing;
+        playing.NotifyPlayback();
+        await fixture.WaitFor(state => state.IsPlaying && state.Source == "Playing.Player");
+        playing.Status = PlaybackStatus.Paused;
+        playing.NotifyPlayback();
+        await fixture.WaitFor(state => state is { Source: "Playing.Player", State: PlayState.Paused, IsTransition: false });
+
+        var confirmedPauseAt = fixture.State.ObservedAt;
+        paused.Status = PlaybackStatus.Playing;
+        paused.NotifyPlayback();
+        await fixture.WaitFor(state => state.IsPlaying && state.Source == "Paused.Player");
+        Require(Stopwatch.GetElapsedTime(confirmedPauseAt, fixture.State.ObservedAt) < TrackState.PauseTailDuration,
+            "A different titled player takes over before the old pause tail expires.");
+
+        fixture.SessionManager.GetSessionList = () => [paused];
+        fixture.SessionManager.NotifySessions();
+        await fixture.WaitFor(_ => fixture.Monitor.Sources.SequenceEqual(["Paused.Player"]));
+        paused.Status = PlaybackStatus.Paused;
+        paused.NotifyPlayback();
+        await fixture.WaitFor(state => state is { Source: "Paused.Player", State: PlayState.Paused, IsTransition: false });
+        Require(fixture.State.Title == "Paused track", "A pause with no other candidates keeps the usual caption.");
+    }
+
     internal static Task RecoveringSourcePreservesPause()
     {
         long began = Stopwatch.Frequency;

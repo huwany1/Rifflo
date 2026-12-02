@@ -22,12 +22,12 @@ $dotnet = Join-Path $repo '.tools\dotnet\dotnet.exe'
 if (!(Test-Path -LiteralPath $dotnet)) { $dotnet = (Get-Command dotnet).Source }
 $fixtureDll = Join-Path $repo 'tests\Rifflo.PlaybackFixture\bin\Release\net10.0-windows10.0.26100.0\Rifflo.PlaybackFixture.dll'
 $edge = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'
-$exe = Join-Path ([IO.Path]::GetFullPath($PublishDirectory)) 'Rifflo.exe'
+$exe = Join-Path (Resolve-VerificationFilePath $PublishDirectory) 'Rifflo.exe'
 if (!$IdentityOnly -and !(Test-Path -LiteralPath $exe)) { throw "Missing diagnostic build at $exe" }
 if (!(Test-Path -LiteralPath $fixtureDll)) { throw 'Build tests\Rifflo.PlaybackFixture in Release before running this experiment.' }
 $null = Get-Command $PlaywrightCli
 $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
-$EvidenceDirectory = [IO.Path]::GetFullPath($EvidenceDirectory)
+$EvidenceDirectory = Resolve-VerificationFilePath $EvidenceDirectory
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 $run = Join-Path $EvidenceDirectory $stamp
 $tokens = Join-Path $run 'tools'
@@ -160,7 +160,7 @@ function Read-TrackSamples([string]$DiagnosticPath, [string]$Title) {
     $until = [Diagnostics.Stopwatch]::StartNew()
     do {
         $sample = Read-JsonSnapshot $DiagnosticPath
-        if ($null -ne $sample -and $sample.title -eq $Title -and ($samples.Count -eq 0 -or $sample.unixTimeMs -ne $samples[-1].unixTimeMs)) {
+        if ($null -ne $sample -and $sample.title -eq $Title -and ($samples.Count -eq 0 -or $sample.stopwatchTimestamp -gt $samples[-1].stopwatchTimestamp)) {
             $samples.Add($sample)
         }
         Start-Sleep -Milliseconds 160

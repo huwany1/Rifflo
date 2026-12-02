@@ -74,7 +74,7 @@ internal sealed class AudioOwnershipProbe
         }
 
         var id = audioProcessId;
-        long childCreatedAt = 0;
+        ProcessIdentity? child = null;
         while (id != 0)
         {
             if (!seen.Add(id))
@@ -83,13 +83,13 @@ internal sealed class AudioOwnershipProbe
                 return Stop(chain.Count == 0 ? "AudioProcessAbsent" : "ParentAbsent");
             if (chain.Count == MaximumAncestryDepth)
                 return Stop("DepthLimit");
-            if (childCreatedAt != 0 && process.CreatedAt != 0 && process.CreatedAt >= childCreatedAt)
+            if (child is { CreatedAt: > 0 } && process.CreatedAt > 0 && !process.StartsBefore(child))
                 return Stop("ParentNotOlder", AudioProcessEvidence.From(process));
 
             chain.Add(AudioProcessEvidence.From(process));
             if (process.CreatedAt == 0)
                 firstUnverified ??= id;
-            childCreatedAt = process.CreatedAt;
+            child = process;
             id = process.ParentId;
         }
 

@@ -15,9 +15,9 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Rifflo.Verification.Helpers.ps1')
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$script:exe = (Resolve-Path (Join-Path $PublishDirectory 'Rifflo.exe')).Path
+$script:exe = Join-Path (Resolve-VerificationFilePath $PublishDirectory) 'Rifflo.exe'
 $null = Assert-RiffloLaunchShell $script:exe
-$EvidenceDirectory = [IO.Path]::GetFullPath($EvidenceDirectory)
+$EvidenceDirectory = Resolve-VerificationFilePath $EvidenceDirectory
 New-Item -ItemType Directory -Path $EvidenceDirectory -Force | Out-Null
 Remove-Item -LiteralPath (Join-Path $EvidenceDirectory 'error.json'), (Join-Path $EvidenceDirectory 'environment-limit.json') -ErrorAction SilentlyContinue
 $fixtureProject = Join-Path $repo 'tests\Rifflo.PlaybackFixture\Rifflo.PlaybackFixture.csproj'
@@ -372,7 +372,7 @@ try {
             $playingCommand = Set-Transition $player $case.title $case.file
             $first = Wait-Release $case.title
             $settled = Wait-Observation "$($case.name) settled bars" { Read-JsonSnapshot $script:diagPath } {
-                param($s) $s.unixTimeMs -gt $first.unixTimeMs -and $s.visible -and $s.capturing
+                param($s) $s.stopwatchTimestamp -gt $first.stopwatchTimestamp -and $s.visible -and $s.capturing
             }
             Check-Switch $case.name $start $before $settled $case.side -PlayingCommand $playingCommand
             $before = $settled
@@ -383,7 +383,7 @@ try {
             param($s) $s.title -ceq 'Switch Silence' -and $s.state -eq 'Playing' -and $s.visible -and $s.captureRunning
         }
         $silence = Wait-Observation 'silent signal bars settle to zero' { Read-JsonSnapshot $script:diagPath } {
-            param($s) $s.unixTimeMs -gt $first.unixTimeMs -and $s.visible -and $s.captureRunning -and
+            param($s) $s.stopwatchTimestamp -gt $first.stopwatchTimestamp -and $s.visible -and $s.captureRunning -and
                 (Test-SilentSpectrum $s)
         } 8
         Check-Switch 'low-to-silent' $start $before $silence -PlayingCommand $playingCommand

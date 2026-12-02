@@ -177,5 +177,6 @@ namespace Rifflo.Media
         }
     }
 
-    internal sealed record EdgeNowPlaying(string Title, string Artist, uint ProcessId, long CreatedAt, nint WindowHandle, string ImagePath);
+    internal sealed record EdgeNowPlaying(string Title, string Artist, uint ProcessId, long CreatedAt, nint WindowHandle, string ImagePath,
+        ProcessGeneration Generation = default);
 }

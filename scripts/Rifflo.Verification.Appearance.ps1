@@ -54,7 +54,7 @@ function Measure-CaptionScroll([object]$Player, [string]$Title, [string]$Artist,
     $time = [Diagnostics.Stopwatch]::StartNew()
     $previous = $first
     while ($time.Elapsed.TotalSeconds -lt (8 + $limit / 30)) {
-        $sample = Wait-Diagnostics "$Mode next sample" { param($s) $s.unixTimeMs -gt $previous.unixTimeMs -and $s.title -eq $Title } 4
+        $sample = Wait-Diagnostics "$Mode next sample" { param($s) $s.stopwatchTimestamp -gt $previous.stopwatchTimestamp -and $s.title -eq $Title } 4
         $samples.Add($sample)
         $offset = $sample.overlayLayout.captionOffset
         if ($repeatAt -eq -1 -and $offset -gt 3 -and $offset -lt $limit - 12) {
@@ -74,7 +74,7 @@ function Measure-CaptionScroll([object]$Player, [string]$Title, [string]$Artist,
     Save-Evidence "$Mode-samples.json" $observed
     $outbound = @($observed | Select-Object -First ([math]::Max(0, $terminalIndex)) | Where-Object { $_.overlayLayout.captionOffset -gt 1 })
     $atEnd = @($observed | Where-Object { [math]::Abs($_.overlayLayout.captionOffset - $limit) -le 0.1 })
-    $endHold = if ($atEnd.Count -gt 1) { $atEnd[-1].unixTimeMs - $atEnd[0].unixTimeMs } else { 0 }
+    $endHold = if ($atEnd.Count -gt 1) { 1000 * (Get-DiagnosticElapsedSeconds $atEnd[0] $atEnd[-1]) } else { 0 }
     $tracedEndHold = $null
     $heldAtEnd = $endHold -ge 850
     if ($env:RIFFLO_FRAME_TRACE -eq '1' -and $first.PSObject.Properties['captionFrames']) {
@@ -91,10 +91,11 @@ function Measure-CaptionScroll([object]$Player, [string]$Title, [string]$Artist,
         $heldAtEnd = $null -ne $tracedEndHold -and [math]::Abs($tracedEndHold - 2000) -le 120
     }
     $zero = @($observed | Select-Object -First ([math]::Max(0, $terminalIndex)) | Where-Object { $_.overlayLayout.captionOffset -lt 0.1 })
-    $firstMove = if ($outbound.Count) { $outbound[0].unixTimeMs - $first.unixTimeMs } else { 0 }
+    $firstMove = if ($outbound.Count) { 1000 * (Get-DiagnosticElapsedSeconds $first $outbound[0]) } else { 0 }
     $moved = $outbound.Count -ge 2
     if ($moved) {
-        $rate = ($outbound[-1].overlayLayout.captionOffset - $outbound[0].overlayLayout.captionOffset) / (($outbound[-1].unixTimeMs - $outbound[0].unixTimeMs) / 1000)
+        $rate = ($outbound[-1].overlayLayout.captionOffset - $outbound[0].overlayLayout.captionOffset) /
+            (Get-DiagnosticElapsedSeconds $outbound[0] $outbound[-1])
         $moved = $rate -gt 26 -and $rate -lt 34
     } else { $rate = 0 }
     $continued = $repeatAt -ge 0 -and $observed.Count -gt ($repeatAt + 1) -and
@@ -123,7 +124,7 @@ function Test-SameCaptionNewTrack([object]$Player, [string]$Title, [string]$Arti
     }
     Set-Playback $Player $Title 'low.wav' -Artist $Artist -AlbumTitle 'Rifflo test album' -TrackNumber 2
     $restarted = Wait-Diagnostics 'new numbered track with the same caption resets to zero' {
-        param($s) $s.unixTimeMs -gt $outbound.unixTimeMs -and $s.captionRevision -gt $outbound.captionRevision -and
+        param($s) $s.stopwatchTimestamp -gt $outbound.stopwatchTimestamp -and $s.captionRevision -gt $outbound.captionRevision -and
             $s.title -eq $Title -and $s.artist -eq $Artist -and
             $s.overlayLayout.captionScrolling -and $s.overlayLayout.captionOffset -eq 0
     } 4

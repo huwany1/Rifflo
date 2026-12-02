@@ -54,12 +54,12 @@ internal static class SettingsInstanceIdentity
             }
         }
 
-        return SettingsStore.InstanceIdentityPath(path).ToUpperInvariant();
+        return FoldPathCase(SettingsStore.InstanceIdentityPath(path));
     }
 
     private static string NormalizeCase(string path, int suffixLength, SafeFileHandle existingDirectory)
     {
-        var identity = new StringBuilder(path.ToUpperInvariant());
+        var identity = new StringBuilder(FoldPathCase(path));
         var suffixStart = path.Length - suffixLength;
         // New folders inherit the nearest existing directory's policy.
         if (UsesCaseSensitiveNames(existingDirectory))
@@ -83,6 +83,19 @@ internal static class SettingsInstanceIdentity
             identity.Remove(start, length);
             identity.Insert(start, path.AsSpan(start, length));
         }
+    }
+
+    private static string FoldPathCase(string path)
+    {
+        if (!OperatingSystem.IsWindows())
+            return path.ToUpperInvariant();
+
+        // Windows filename casing maps each UTF-16 code unit independently.
+        return string.Create(path.Length, path, static (folded, original) =>
+        {
+            for (var index = 0; index < folded.Length; index++)
+                folded[index] = (char)RtlUpcaseUnicodeChar(original[index]);
+        });
     }
 
     private static SafeFileHandle OpenDirectory(ReadOnlySpan<char> directory) =>
@@ -125,4 +138,7 @@ internal static class SettingsInstanceIdentity
 
     [DllImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, StringBuilder path, uint capacity, uint flags);
+
+    [DllImport("ntdll.dll", ExactSpelling = true)]
+    private static extern ushort RtlUpcaseUnicodeChar(ushort character);
 }

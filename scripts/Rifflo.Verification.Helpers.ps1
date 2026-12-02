@@ -1,3 +1,12 @@
+function Resolve-VerificationFilePath([string]$Path) {
+    $provider = $null
+    $drive = $null
+    # Resolve from PowerShell's current location, including paths that will be created.
+    $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    if ($provider.Name -ne 'FileSystem') { throw "Verification paths must use the FileSystem provider: $Path" }
+    $resolved
+}
+
 function Read-JsonSnapshot([string]$Path) {
     if (![IO.File]::Exists($Path)) { return $null }
     try {
@@ -120,6 +129,10 @@ function Wait-Diagnostics([string]$Description, [scriptblock]$Condition, [int]$S
     Wait-Observation $Description { Get-Diagnostics } $Condition $Seconds
 }
 
+function Get-DiagnosticElapsedSeconds([object]$First, [object]$Last) {
+    ($Last.stopwatchTimestamp - $First.stopwatchTimestamp) / $First.stopwatchFrequency
+}
+
 function Get-PlaybackFixtureRuntime {
     $runtimeRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\.tools\dotnet'))
     if (Test-Path -LiteralPath (Join-Path $runtimeRoot 'dotnet.exe') -PathType Leaf) { return $runtimeRoot }
@@ -237,7 +250,7 @@ function Measure-RiffloPhase([Diagnostics.Process]$Process, [string]$Phase, [int
         packets = $last.diagnostics.packetCount - $first.diagnostics.packetCount
         fft = $last.diagnostics.fftCount - $first.diagnostics.fftCount
         draw = $last.diagnostics.drawCount - $first.diagnostics.drawCount
-        diagnosticTimeSpanSeconds = ($last.diagnostics.unixTimeMs - $first.diagnostics.unixTimeMs) / 1000
+        diagnosticTimeSpanSeconds = Get-DiagnosticElapsedSeconds $first.diagnostics $last.diagnostics
         sampledStates = @($raw.diagnostics.state | Sort-Object -Unique)
         sampledVisibility = @($raw.diagnostics.visible | Sort-Object -Unique)
         sampledCapture = @($raw.diagnostics.capturing | Sort-Object -Unique)
@@ -341,28 +354,62 @@ function Set-SettingToggle([object]$Root, [string]$Id, [bool]$Enabled) {
     if (($toggle.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) -ne $Enabled) { $toggle.Toggle() }
 }
 
-function Get-VisibleTrayIcon([int]$ExplorerProcessId, [string]$Name) {
+$script:verificationInstanceIdentity = $null
+
+function Get-IsolatedInstanceName {
+    if ($null -ne $script:verificationInstanceIdentity -and $script:verificationInstanceIdentity.path -ceq $script:settingsPath) {
+        return $script:verificationInstanceIdentity.name
+    }
+
+    $placementProject = Join-Path $PSScriptRoot '..\tests\Rifflo.PlacementChecks\Rifflo.PlacementChecks.csproj'
+    $placementBuild = Join-Path $script:tempDir 'placement-build'
+    $runtimeRoot = Get-PlaybackFixtureRuntime
+    $dotnet = if ($runtimeRoot) { Join-Path $runtimeRoot 'dotnet.exe' } else { (Get-Command dotnet).Source }
+    $name = & $dotnet run --project $placementProject -c Release --artifacts-path $placementBuild --no-launch-profile --verbosity quiet -- --instance-name $script:settingsPath |
+        Select-Object -Last 1
+    if ($LASTEXITCODE -ne 0 -or $name -notmatch '^Local\\Rifflo\.[0-9A-Fa-f]+\.[0-9A-F]{64}$') {
+        throw 'Resolving the isolated verification profile mutex failed.'
+    }
+
+    $script:verificationInstanceIdentity = [pscustomobject]@{ path = $script:settingsPath; name = $name }
+    $name
+}
+
+function Get-RiffloTrayNames([string]$ExplicitName) {
+    if ($ExplicitName) { return $ExplicitName }
+
+    $instanceHash = (Get-IsolatedInstanceName).Split('.')[-1]
+    $canonicalName = 'Rifflo (' + $instanceHash.Substring(0, 8) + ')'
+    $canonicalName
+
+    # Older published builds use the supplied profile path without following its parent aliases.
+    $normalizedPath = [IO.Path]::GetFullPath($script:settingsPath).ToUpperInvariant()
+    $legacyHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($normalizedPath)))
+    $legacyName = 'Rifflo (' + $legacyHash.Substring(0, 8) + ')'
+    if ($legacyName -cne $canonicalName) { $legacyName }
+}
+
+function Get-VisibleTrayIcon([int]$ExplorerProcessId, [string[]]$Names) {
     $classes = @('Shell_TrayWnd','Shell_SecondaryTrayWnd','TopLevelWindowForOverflowXamlIsland','NotifyIconOverflowWindow')
     $windows = @([RiffloVerificationNative]::Windows($ExplorerProcessId) | Where-Object { $_.Visible -and $_.ClassName -in $classes })
-    $icon = Find-UiaInWindows $windows $Name
-    if ($null -eq $icon -or $icon.Current.IsOffscreen) { return $null }
-    $point = Get-UiaClickPoint $icon
-    $hit = [RiffloVerificationNative]::WindowAt($point.x, $point.y)
-    if ($hit.ProcessId -eq $ExplorerProcessId -and $hit.ClassName -in $classes) {
-        return $icon
+    foreach ($name in $Names) {
+        $icon = Find-UiaInWindows $windows $name
+        if ($null -eq $icon -or $icon.Current.IsOffscreen) { continue }
+        $point = Get-UiaClickPoint $icon
+        $hit = [RiffloVerificationNative]::WindowAt($point.x, $point.y)
+        if ($hit.ProcessId -eq $ExplorerProcessId -and $hit.ClassName -in $classes) {
+            return $icon
+        }
     }
     return $null
 }
 
 function Find-TrayRifflo([string]$TrayName) {
-    if (!$TrayName) {
-        $normalizedPath = [IO.Path]::GetFullPath($script:settingsPath).ToUpperInvariant()
-        $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($normalizedPath)))
-        $TrayName = 'Rifflo (' + $hash.Substring(0, 8) + ')'
-    }
+    $trayNames = @(Get-RiffloTrayNames $TrayName)
+    $description = $trayNames -join ' / '
     $tray = [RiffloVerificationNative]::Windows(0) | Where-Object ClassName -EQ 'Shell_TrayWnd' | Select-Object -First 1
     if ($null -ne $tray) {
-        $icon = Get-VisibleTrayIcon $tray.ProcessId $trayName
+        $icon = Get-VisibleTrayIcon $tray.ProcessId $trayNames
         if ($null -ne $icon) { return $icon }
 
         $trayRoot = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$tray.Hwnd)
@@ -377,11 +424,11 @@ function Find-TrayRifflo([string]$TrayName) {
             $point = Get-UiaClickPoint $button
             [RiffloVerificationNative]::Click($point.x, $point.y, $false)
             Start-Sleep -Milliseconds 450
-            return Wait-Observation "$trayName in tray overflow" { Get-VisibleTrayIcon $tray.ProcessId $trayName } { $true } 5
+            return Wait-Observation "$description in tray overflow" { Get-VisibleTrayIcon $tray.ProcessId $trayNames } { $true } 5
         }
     }
 
-    throw "$trayName could not be found in the tray or notification overflow."
+    throw "$description could not be found in the tray or notification overflow."
 }
 
 function Find-RiffloTrayMenuPoint([string]$Label, [int]$ProcessId) {

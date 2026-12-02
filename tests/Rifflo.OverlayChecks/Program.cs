@@ -57,6 +57,7 @@ internal static class Program
         CheckIdleClock();
         CheckMarquee();
         CheckText();
+        CheckBidirectionalCaption();
         CheckViewportBoundary();
         CheckMarqueePixels();
         CheckTrackRevision();
@@ -258,6 +259,48 @@ internal static class Program
         fixedCaption.ClearValue(FrameworkElement.HeightProperty);
         Arrange(fixedCaption);
         Check(tall.Width, fixedCaption.ContentWidth, "automatic height restores the full desktop caption size");
+    }
+
+    private static void CheckBidirectionalCaption()
+    {
+        const double scale = 1.25;
+        foreach (var mode in Enum.GetValues<TextFormattingMode>())
+        {
+            var fields = Draw("[02] مرحبا!", "שלום…");
+            var title = FindRun(fields.Drawing, '!');
+            var separator = FindRun(fields.Drawing, '·');
+            var artist = FindRun(fields.Drawing, '…');
+            Require(title.GlyphRun.BidiLevel % 2 == 1 && artist.GlyphRun.BidiLevel % 2 == 1,
+                $"{mode} attaches terminal punctuation to the independently directed Arabic title and Hebrew artist");
+            Require(title.Bounds.Right < separator.Bounds.Left && separator.Bounds.Right < artist.Bounds.Left,
+                $"{mode} keeps the title, separator and artist in their respective positions");
+            Require(fields.Drawing.Bounds.Left >= 0 && fields.Drawing.Bounds.Left < 20 && fields.Drawing.Bounds.Right <= fields.Width,
+                $"{mode} measures the entire bidirectional caption from the left edge");
+
+            var mixed = Draw("Song 24 – שלום!");
+            Require(FindRun(mixed.Drawing, '!').GlyphRun.BidiLevel % 2 == 0,
+                $"{mode} preserves terminal punctuation in a title whose first strong character is left-to-right");
+            var neutral = Draw("24 …");
+            Require(FindRun(neutral.Drawing, '…').GlyphRun.BidiLevel % 2 == 0,
+                $"{mode} uses left-to-right layout when a field has only digits and punctuation");
+
+            var longTitle = Draw(new string('ש', 30) + "…");
+            Require(longTitle.Width > 160 && FindRun(longTitle.Drawing, '…').GlyphRun.BidiLevel % 2 == 1,
+                $"{mode} retains the ellipsis in a right-to-left caption wider than the viewport");
+            VerifyEndGlyph(longTitle, 160, scale);
+
+            CaptionDrawing Draw(string title, string artist = "") => CaptionDrawing.Create(title, artist, 24, Brushes.White, scale, mode);
+        }
+
+        static GlyphRunDrawing FindRun(DrawingGroup group, char character) => GlyphRuns(group)
+            .Single(run => run.GlyphRun.Characters.Contains(character));
+
+        static IEnumerable<GlyphRunDrawing> GlyphRuns(DrawingGroup group) => group.Children.SelectMany(child => child switch
+        {
+            GlyphRunDrawing run => [run],
+            DrawingGroup nested => GlyphRuns(nested),
+            _ => []
+        });
     }
 
     private static void VerifyEndGlyph(CaptionDrawing line, double viewportWidth, double pixelsPerDip)

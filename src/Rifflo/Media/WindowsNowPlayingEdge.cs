@@ -152,11 +152,12 @@ internal sealed class WindowsNowPlayingEdge
                     if (info.GetInfo(out var verifiedWindow, out var verifiedPid, out var verifiedDevice) != 0 ||
                         verifiedWindow != window || verifiedPid != pid || verifiedDevice != device ||
                         ProcessSnapshot.ReadBrowserOwner(pid, window) is not { } verified || verified.CreatedAt != process.CreatedAt ||
+                        verified.Generation != process.Generation ||
                         !string.Equals(verified.ImagePath, process.ImagePath, StringComparison.OrdinalIgnoreCase) ||
                         playback.GetPlayback(out state) != 0 || state.State != Playing)
                         return Reject("NowPlayingOwnerChanged");
 
-                    return new(title, artist, pid, process.CreatedAt, window, process.ImagePath);
+                    return new(title, artist, pid, process.CreatedAt, window, process.ImagePath, process.Generation);
                 }
                 finally { Marshal.ReleaseComObject(properties); }
             }
@@ -295,4 +296,5 @@ internal sealed class WindowsNowPlayingEdge
     private static extern int PropVariantClear(ref PropertyValue value);
 }
 
-internal sealed record EdgeNowPlaying(string Title, string Artist, uint ProcessId, long CreatedAt, nint WindowHandle, string ImagePath);
+internal sealed record EdgeNowPlaying(string Title, string Artist, uint ProcessId, long CreatedAt, nint WindowHandle, string ImagePath,
+    ProcessGeneration Generation);

@@ -148,8 +148,8 @@ internal static class AudioMonitorChecks
         var windows = monitor.FftCount;
         var levels = new float[AudioMonitor.BandCount];
         monitor.ReadBands(levels, 1);
-        var endpointMute = new AudioMuteState(() => fixture.LastSource.Changed());
-        var sessionMute = new AudioMuteState(() => fixture.LastSource.Changed());
+        var endpointMute = new AudioMuteState(muted => VolumeChanged(muted, null));
+        var sessionMute = new AudioMuteState(muted => VolumeChanged(muted, "selected-session"));
         endpointMute.CompleteRead(endpointMute.BeginRead(), false);
         sessionMute.CompleteRead(sessionMute.BeginRead(), false);
 
@@ -197,7 +197,7 @@ internal static class AudioMonitorChecks
         await WaitFor(() => monitor.CaptureStatus.State == AudioCaptureState.Live);
 
         int changes = 0;
-        var seedRace = new AudioMuteState(() => changes++);
+        var seedRace = new AudioMuteState(_ => changes++);
         var revision = seedRace.BeginRead();
         seedRace.Notify(0, false);
         Check(seedRace.CompleteRead(revision, false), "An outdated read reports the mute state observed by the callback.");
@@ -209,7 +209,7 @@ internal static class AudioMonitorChecks
         Check(changes == 2, "The first change back to audible remains observable after initial seeding.");
 
         int recoveredChanges = 0;
-        var recoveredMute = new AudioMuteState(() => recoveredChanges++);
+        var recoveredMute = new AudioMuteState(_ => recoveredChanges++);
         recoveredMute.CompleteRead(recoveredMute.BeginRead(), false);
         Check(recoveredMute.CompleteRead(recoveredMute.BeginRead(), true) && recoveredChanges == 0,
             "Polling reports a missed mute without producing a redundant notification.");
@@ -222,10 +222,18 @@ internal static class AudioMonitorChecks
         Check(recoveredChanges == 3, "An unmute found by polling must enable the next mute notification.");
 
         int concurrentChanges = 0;
-        var concurrentMute = new AudioMuteState(() => Interlocked.Increment(ref concurrentChanges));
+        var concurrentMute = new AudioMuteState(_ => Interlocked.Increment(ref concurrentChanges));
         concurrentMute.CompleteRead(concurrentMute.BeginRead(), false);
         Parallel.For(0, 64, _ => concurrentMute.Notify(0.5f, true));
         Check(concurrentChanges == 1, "Concurrent callbacks with the same effective mute only invalidate approval once.");
+
+        void VolumeChanged(bool muted, string? sessionId)
+        {
+            if (muted)
+                fixture.LastSource.SamplesInvalidated("output", sessionId);
+            else
+                fixture.LastSource.Changed();
+        }
     }
 
     public static async Task RenderTopologyNotifications()
@@ -686,6 +694,9 @@ internal static class AudioMonitorChecks
 
     public static async Task InactiveSessionClearsBufferedAudio()
     {
+        await CoalescedRevocationClearsBufferedAudio("selected-session");
+        await CoalescedRevocationClearsBufferedAudio(null);
+
         var fixture = new Fixture();
         await using var monitor = fixture.CreateMonitor(timing: Timing with { PacketGrace = 2500 });
         var playing = new TrackState("First", "Playing track", "", PlayState.Playing) { SessionId = 1 };
@@ -739,6 +750,66 @@ internal static class AudioMonitorChecks
         fixture.LastRecorder.CaptureCallback()!(Tone(4500, SpectrumAnalyzer.Size), false, false, 0);
         await WaitFor(() => monitor.CaptureStatus.State == AudioCaptureState.Live);
         Check(monitor.FftCount == windows + 2, "If every timestamp is unusable, reopening discards the old native queue and restores live audio.");
+    }
+
+    private static async Task CoalescedRevocationClearsBufferedAudio(string? sessionId)
+    {
+        var selected = First with { AppId = "First" };
+        var processes = new Dictionary<uint, ProcessIdentity> { [selected.Id] = selected, [Other.Id] = Other };
+        var matched = AudioSourceMatcher.Match("First", processes,
+            [new(selected.Id, false, "output", SessionId: "selected-session"),
+             new(Other.Id, false, "output", SessionId: "unrelated-session")]);
+        var fixture = new Fixture { Match = _ => matched };
+        await using var monitor = fixture.CreateMonitor(timing: Timing with { PacketGrace = 2500, IdentityInterval = 15_000 });
+        var playing = new TrackState("First", "Playing track", "", PlayState.Playing) { SessionId = 1 };
+        var recorder = await Play(fixture, monitor, playing, Tone(115, SpectrumAnalyzer.Size + 1000));
+        var originalGeneration = monitor.ReadDiagnostics()?.SampleGeneration;
+
+        fixture.LastSource.SamplesInvalidated("output", "unrelated-session");
+        fixture.LastSource.SamplesInvalidated("unrelated-output");
+        await WaitFor(() => monitor.ReadDiagnostics()?.Approved == true);
+        Check(monitor.ReadDiagnostics()?.SampleGeneration == originalGeneration && fixture.Created == 1,
+            "An unrelated audio session or output does not clear the selected recorder's analyzer.");
+
+        var inspectEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var finishInspection = new ManualResetEventSlim();
+        fixture.Match = _ =>
+        {
+            inspectEntered.TrySetResult();
+            finishInspection.Wait(TimeSpan.FromSeconds(5));
+            return matched;
+        };
+
+        var oldPacketAt = Stopwatch.GetTimestamp();
+        var packets = monitor.PacketCount;
+        var windows = monitor.FftCount;
+        var queuedCallback = recorder.CaptureCallback()!;
+        try
+        {
+            fixture.LastSource.SamplesInvalidated("output", sessionId);
+            await inspectEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            fixture.LastSource.Changed();
+            finishInspection.Set();
+            await WaitFor(() => monitor.ReadDiagnostics()?.Approved == true);
+        }
+        finally { finishInspection.Set(); }
+
+        var levels = new float[AudioMonitor.BandCount];
+        monitor.ReadBands(levels, 1, Stopwatch.GetTimestamp(), out long readGeneration);
+        Check(monitor.ReadDiagnostics()?.SampleGeneration != originalGeneration && readGeneration == 0 &&
+            levels.All(level => level == 0) && !monitor.Capturing && fixture.Created == 1,
+            "Coalesced session or endpoint changes discard unread bands without replacing the recorder.");
+
+        queuedCallback(Tone(115, SpectrumAnalyzer.Size), false, false, oldPacketAt);
+        Check(monitor.PacketCount == packets && monitor.FftCount == windows,
+            "A callback from before the invalidation must not reach the reapproved recorder.");
+        recorder.Emit(Tone(4500, SpectrumAnalyzer.Size - 1));
+        Check(monitor.FftCount == windows, "Fresh partial audio cannot complete the old analyzer window.");
+        recorder.Emit(Tone(4500, 1));
+        monitor.ReadBands(levels, 1, Stopwatch.GetTimestamp() + Stopwatch.Frequency / 10, out readGeneration);
+        Check(monitor.FftCount == windows + 1 && readGeneration != 0 &&
+            levels.Skip(AudioMonitor.BandCount / 2).Max() > levels.Take(AudioMonitor.BandCount / 2).Max(),
+            "A complete window of fresh audio restores the live spectrum on the same recorder.");
     }
 
     public static async Task SameSessionTransition()
@@ -946,7 +1017,7 @@ internal static class AudioMonitorChecks
     }
 
     private static AudioMatch Matched(ProcessIdentity target) => new(MatchState.Matched, MatchBasis.ExactIdentity,
-        MatchReason.Matched, target, EndpointIds: ["output"]);
+        MatchReason.Matched, target, EndpointIds: ["output"], Sessions: [new(target.Id, false, "output", SessionId: "selected-session")]);
 
     private static async Task WaitFor(Func<bool> condition, [CallerArgumentExpression(nameof(condition))] string? description = null)
     {
@@ -1011,6 +1082,8 @@ internal static class AudioMonitorChecks
                 includeOwnershipEvidence ? owner.OwnershipEvidence : null);
         }
         public void Changed() => changed(AudioSourceChange.Session);
+        public void SamplesInvalidated(string endpointId, string? sessionId = null) =>
+            changed(AudioSourceChange.InvalidateSamples(endpointId, sessionId));
         public void DeviceListChanged() => changed(AudioSourceChange.EndpointList);
         public void TopologyChanged() => changed(AudioSourceChange.OutputTopology);
         public void Dispose() => Disposed.TrySetResult();

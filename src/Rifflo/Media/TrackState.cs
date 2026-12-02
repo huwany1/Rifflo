@@ -5,6 +5,7 @@ public enum PlayState { None, Playing, Paused, Stopped, Changing, Closed }
 public sealed record TrackState(string Source, string Title, string Artist, PlayState State)
 {
     internal const int TransitionMilliseconds = 300;
+    internal static readonly TimeSpan PauseTailDuration = TimeSpan.FromSeconds(2);
 
     public bool AudioEligible { get; init; } = true;
     internal AudioCompetition AudioCompetition { get; init; } = AudioCompetition.Empty;

@@ -14,13 +14,13 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Rifflo.Verification.Helpers.ps1')
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$script:exe = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Rifflo.exe'))
+$script:exe = Join-Path (Resolve-VerificationFilePath $PublishDirectory) 'Rifflo.exe'
 $shellElevated = Test-VerificationShellElevated
 $executionLevel = if ($Phase -eq 'Start') { Assert-RiffloLaunchShell $script:exe }
 if ($shellElevated -and ($Phase -notin 'Start', 'Finish' -or $executionLevel -eq 'asInvoker')) {
     throw 'Run this phase from a regular PowerShell 7 window using the same Windows account as KuGou.'
 }
-$EvidenceDirectory = [IO.Path]::GetFullPath($EvidenceDirectory)
+$EvidenceDirectory = Resolve-VerificationFilePath $EvidenceDirectory
 New-Item -ItemType Directory -Path $EvidenceDirectory -Force | Out-Null
 $manifestPath = Join-Path $EvidenceDirectory 'run.json'
 $trial = $null
@@ -134,15 +134,21 @@ function Read-LiveSample([object]$Diagnostic) {
 }
 
 function Read-SteadyWindow([string]$Label, [int]$SettleMilliseconds = $settleMs, [int]$Count = $steadySamples) {
-    $after = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + $SettleMilliseconds
+    $frequency = [Diagnostics.Stopwatch]::Frequency
+    $after = [Diagnostics.Stopwatch]::GetTimestamp() + [long][Math]::Ceiling($SettleMilliseconds * ($frequency / 1000))
     $series = [System.Collections.Generic.List[object]]::new()
     for ($index = 0; $index -lt $Count; $index++) {
-        $timeout = 6 + [int][Math]::Ceiling([Math]::Max(0, $after - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) / 1000)
+        $timeout = 6 + [int][Math]::Ceiling([Math]::Max(0, $after - [Diagnostics.Stopwatch]::GetTimestamp()) / $frequency)
         $diagnostic = Wait-Observation "new diagnostics for $Label" { Get-LiveDiagnostics } {
-            param($s) $s.unixTimeMs -gt $after
+            param($s)
+            if (!$s.PSObject.Properties['stopwatchTimestamp'] -or !$s.PSObject.Properties['stopwatchFrequency'] -or
+                $s.stopwatchFrequency -ne $frequency) {
+                throw 'Rifflo diagnostics must use the verification shell stopwatch frequency.'
+            }
+            $s.stopwatchTimestamp -gt $after
         } $timeout
         $series.Add((Read-LiveSample $diagnostic))
-        $after = $diagnostic.unixTimeMs
+        $after = $diagnostic.stopwatchTimestamp
     }
     Save-Evidence "$Label.samples.json" $series.ToArray()
     $series.ToArray()
@@ -196,7 +202,8 @@ function Save-DynamicSong([string]$Label, [object[]]$Samples, [string]$ExpectedT
         $matches -and (Test-AdvancingCounts $Samples) -and $arrays.Count -ge 3
     ) @{
         title = $last.title; artist = $last.artist; uniqueBandArrays = $arrays.Count
-        spanMs = $last.unixTimeMs - $first.unixTimeMs; packetDelta = $last.packetCount - $first.packetCount
+        spanMs = [Math]::Round([Diagnostics.Stopwatch]::GetElapsedTime($first.stopwatchTimestamp, $last.stopwatchTimestamp).TotalMilliseconds)
+        packetDelta = $last.packetCount - $first.packetCount
         fftDelta = $last.fftCount - $first.fftCount; match = $last.audioMatch
     }
 }
@@ -361,7 +368,12 @@ function Invoke-IsolationTrial {
         maximumComparedHighPeak = $positiveHigh.max * $isolationRatio
         windows = @(
             foreach ($series in ,$baseline + ,$first + ,$off + ,$second + ,$positive) {
-                @{ samples = $series.Count; first = $series[0].rifflo.unixTimeMs; last = $series[-1].rifflo.unixTimeMs }
+                $start = $series[0].rifflo
+                $end = $series[-1].rifflo
+                @{
+                    samples = $series.Count; first = $start.unixTimeMs; last = $end.unixTimeMs
+                    spanMs = [Math]::Round([Diagnostics.Stopwatch]::GetElapsedTime($start.stopwatchTimestamp, $end.stopwatchTimestamp).TotalMilliseconds)
+                }
             }
         )
     }

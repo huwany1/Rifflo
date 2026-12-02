@@ -1,13 +1,30 @@
 using System.IO;
+using System.Text.Json.Serialization;
 using Rifflo.Media;
 
 namespace Rifflo.Audio;
 
 internal sealed record ProcessIdentity(
     uint Id, uint ParentId, long CreatedAt, string ImagePath, string PackageFamily, string AppId,
-    IReadOnlyList<string> WindowAppIds, string SnapshotName = "");
+    IReadOnlyList<string> WindowAppIds, string SnapshotName = "", ProcessGeneration Generation = default)
+{
+    public bool StartsBefore(ProcessIdentity other)
+    {
+        if (CreatedAt <= 0 || other.CreatedAt <= 0 || Generation.IsKnown != other.Generation.IsKnown)
+            return false;
+        if (!Generation.IsKnown)
+            return CreatedAt < other.CreatedAt;
+        if (Generation.InterruptTime != other.Generation.InterruptTime)
+            return Generation.InterruptTime < other.Generation.InterruptTime;
 
-internal readonly record struct ActiveAudioSession(uint ProcessId, bool? Muted, string? EndpointId = null, float? Peak = null);
+        // Interrupt time can tie within a tick. Keep the previous FILETIME ordering
+        // only when the process sequence also supports it.
+        return Generation.Sequence < other.Generation.Sequence && CreatedAt < other.CreatedAt;
+    }
+}
+
+internal readonly record struct ActiveAudioSession(uint ProcessId, bool? Muted, string? EndpointId = null, float? Peak = null,
+    [property: JsonIgnore] string? SessionId = null);
 
 internal enum MatchState { Missing, Ambiguous, Waiting, Muted, Matched }
 internal enum MatchBasis { None, ExactIdentity, Executable, ShellRegistration, SignedKuGou, NowPlayingSession }
@@ -19,7 +36,8 @@ internal enum MatchReason
 
 internal readonly record struct AudioMatch(MatchState State, MatchBasis Basis, MatchReason Reason,
     ProcessIdentity? Process = null, ProcessIdentity? Instance = null, string? RegistrationTarget = null,
-    IReadOnlyList<string>? EndpointIds = null, BrowserMediaOwner? BrowserOwner = null);
+    IReadOnlyList<string>? EndpointIds = null, BrowserMediaOwner? BrowserOwner = null,
+    IReadOnlyList<ActiveAudioSession>? Sessions = null);
 
 internal static class AudioSourceMatcher
 {
@@ -69,10 +87,10 @@ internal static class AudioSourceMatcher
 
         if (match.State == MatchState.Matched && match.Process is { } matched)
         {
-            var endpoints = audio.Where(session => DescendsFrom(session.ProcessId, matched.Id, processes))
-                .Select(session => session.EndpointId).OfType<string>().Distinct(StringComparer.Ordinal)
+            var sessions = audio.Where(session => DescendsFrom(session.ProcessId, matched.Id, processes)).ToArray();
+            var endpoints = sessions.Select(session => session.EndpointId).OfType<string>().Distinct(StringComparer.Ordinal)
                 .Order(StringComparer.Ordinal).ToArray();
-            return match with { EndpointIds = endpoints };
+            return match with { EndpointIds = endpoints, Sessions = sessions };
         }
 
         return match;
@@ -167,6 +185,7 @@ internal static class AudioSourceMatcher
         const MatchBasis basis = MatchBasis.NowPlayingSession;
         if (!owner.IsCurrent || owner.WindowHandle == 0 || owner.CreatedAt <= 0 ||
             !processes.TryGetValue(owner.ProcessId, out var root) || root.CreatedAt != owner.CreatedAt ||
+            root.Generation != owner.Generation ||
             !Equal(Path.GetFileName(root.ImagePath), EdgeExecutable) ||
             (owner.ImagePath is { } image && !Equal(root.ImagePath, image)))
             return new(MatchState.Ambiguous, basis, MatchReason.UnverifiedBrowserOwner, BrowserOwner: owner);
@@ -335,12 +354,12 @@ internal static class AudioSourceMatcher
 
     private static IEnumerable<ProcessIdentity> VerifiedAncestry(uint pid, IReadOnlyDictionary<uint, ProcessIdentity> processes)
     {
-        long childCreatedAt = long.MaxValue;
+        ProcessIdentity? child = null;
         while (processes.TryGetValue(pid, out var process) && process.CreatedAt > 0 &&
-            process.CreatedAt < childCreatedAt && process.ImagePath.Length != 0)
+            (child is null || process.StartsBefore(child)) && process.ImagePath.Length != 0)
         {
             yield return process;
-            childCreatedAt = process.CreatedAt;
+            child = process;
             pid = process.ParentId;
         }
     }
@@ -382,7 +401,7 @@ internal static class AudioSourceMatcher
             // out a separate instance.
             if (process.WindowAppIds.Count == 0 &&
                 processes.TryGetValue(process.ParentId, out var parent) &&
-                parent.CreatedAt > 0 && parent.CreatedAt < process.CreatedAt &&
+                parent.StartsBefore(process) &&
                 process.ImagePath.Length != 0 && Equal(process.ImagePath, parent.ImagePath))
                 continue;
 
@@ -433,7 +452,7 @@ internal static class AudioSourceMatcher
             if (--remaining == 0 || !processes.TryGetValue(process.ParentId, out var parent))
                 return false;
             bool verified = process.CreatedAt != 0 && parent.CreatedAt != 0;
-            if (verified ? parent.CreatedAt >= process.CreatedAt : !allowUnverified)
+            if (verified ? !parent.StartsBefore(process) : !allowUnverified)
                 return false;
 
             processId = parent.Id;

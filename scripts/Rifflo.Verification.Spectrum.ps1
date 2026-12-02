@@ -2,8 +2,8 @@ function Read-SpectrumSamples([object]$First, [int]$Count) {
     $sample = $First
     $sample
     for ($index = 1; $index -lt $Count; $index++) {
-        $previousTime = $sample.unixTimeMs
-        $sample = Wait-Diagnostics 'next distinct spectrum sample' { param($s) $s.unixTimeMs -gt $previousTime } 8
+        $previousTime = $sample.stopwatchTimestamp
+        $sample = Wait-Diagnostics 'next distinct spectrum sample' { param($s) $s.stopwatchTimestamp -gt $previousTime } 8
         $sample
     }
 }
@@ -233,11 +233,12 @@ function Invoke-SpectrumVerification {
         param($s) $s.title -eq $silenceTitle -and $s.spectrumMode -eq 'Live' -and (Get-BandEvidence $s).highPeak -gt 0.08
     } 13
     Save-Evidence '07-silent-pcm.json' @{ lead = $lead; silence = $silenceSamples; resumed = $tail }
+    $silenceElapsedMs = 1000 * (Get-DiagnosticElapsedSeconds $silence $silenceSamples[-1])
     Add-Assertion 'healthy same-source silence stays live for more than the no-packet timeout with quiet bars and advancing packets' (
-        $silenceSamples[-1].unixTimeMs - $silence.unixTimeMs -gt 6000 -and
+        $silenceElapsedMs -gt 6000 -and
         @($silenceSamples | Where-Object { $_.spectrumMode -ne 'Live' -or !$_.captureRunning -or (Get-BandEvidence $_).peak -ge 0.04 }).Count -eq 0 -and
         $silenceSamples[-1].packetCount -gt $silence.packetCount -and $tail.captureAttemptCount -eq $lead.captureAttemptCount
-    ) @{ elapsedMs = $silenceSamples[-1].unixTimeMs - $silence.unixTimeMs; packets = $silenceSamples.packetCount; heights = $silenceSamples[-1].renderedBarHeights; captureAttempts = @($lead.captureAttemptCount, $tail.captureAttemptCount) }
+    ) @{ elapsedMs = $silenceElapsedMs; packets = $silenceSamples.packetCount; heights = $silenceSamples[-1].renderedBarHeights; captureAttempts = @($lead.captureAttemptCount, $tail.captureAttemptCount) }
 
     try {
         $muteProbe = (Invoke-PlaybackFixtureExecutable --mute-fixture-session $player.process.Id true | ConvertFrom-Json)

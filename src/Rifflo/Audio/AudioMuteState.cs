@@ -1,6 +1,6 @@
 namespace Rifflo.Audio;
 
-internal sealed class AudioMuteState(Action changed)
+internal sealed class AudioMuteState(Action<bool> changed)
 {
     private readonly object gate = new();
     private bool? lastMute;
@@ -34,6 +34,6 @@ internal sealed class AudioMuteState(Action changed)
             lastMute = next;
         }
         if (needsRefresh)
-            changed();
+            changed(next);
     }
 }
