@@ -16,6 +16,7 @@ internal static class SettingsWindowChecks
         try
         {
             CheckOptions(window);
+            CheckNumericValues(window);
             CheckAutomaticPlayerName(window);
             CheckWorkArea(window);
             CheckShortWorkArea(window);
@@ -30,13 +31,22 @@ internal static class SettingsWindowChecks
 
     private static void CheckOptions(SettingsWindow window)
     {
-        var settings = AppSettings.Defaults with { Opacity = 0.20001, PreferredSource = "CONTOSO!APP" };
+        var original = AppSettings.Defaults with
+        {
+            TextWidth = 199.4,
+            FontSize = 20.25,
+            Opacity = 0.20001,
+            BarCount = 19,
+            Sensitivity = 1.23,
+            PreferredSource = "CONTOSO!APP"
+        };
+        var settings = original;
         window.SetSettings(settings);
         window.OptionsUpdated += Apply;
         window.SetSources(["Contoso!App"]);
 
         window.ShowArtist.IsChecked = false;
-        Require(settings == (AppSettings.Defaults with { ShowArtist = false, Opacity = 0.20001, PreferredSource = "CONTOSO!APP" }),
+        Require(settings == (original with { ShowArtist = false }),
             "A display toggle must preserve exact unrelated settings loaded from disk.");
 
         window.PreferredSource.SelectedIndex = 0;
@@ -45,10 +55,11 @@ internal static class SettingsWindowChecks
         window.Animation60Fps.IsChecked = true;
         window.BroadcastCaptureOption.IsChecked = true;
         window.ObsBrowserSourceOption.IsChecked = true;
-        Require(settings == (AppSettings.Defaults with
+        Require(settings == (original with
         {
             ShowArtist = false,
             Opacity = 0.7,
+            PreferredSource = "",
             Layout = OverlayLayout.CaptionLeft,
             AnimationFrameRate = 60,
             BroadcastCaptureEnabled = true,
@@ -60,6 +71,57 @@ internal static class SettingsWindowChecks
         void Apply(AppSettings changed)
         {
             settings = changed;
+            window.SetSettings(settings);
+        }
+    }
+
+    private static void CheckNumericValues(SettingsWindow window)
+    {
+        var settings = AppSettings.Defaults with { TextWidth = 199, Sensitivity = 2 };
+        window.SetSettings(settings);
+        window.OptionsUpdated += Apply;
+        try
+        {
+            window.TextWidthValue.Text = "3";
+            window.TextWidthValue.Text = "32";
+            Require(window.TextWidthValue.Text == "32" && window.TextWidthSlider.Value == 199 && settings.TextWidth == 199,
+                "An incomplete width stays editable without changing the slider or the setting.");
+            window.TextWidthValue.Text = "320";
+            Require(window.TextWidthSlider.Value == 320 && settings.TextWidth == 320,
+                "Completing the width immediately updates the slider and the setting.");
+
+            window.FontSizeValue.Text = "24";
+            window.OpacityValue.Text = "75";
+            window.BarCountValue.Text = "25";
+            Require(window.FontSizeSlider.Value == 24 && settings.FontSize == 24 &&
+                window.OpacitySlider.Value == 75 && settings.Opacity == 0.75 &&
+                window.BarCountSlider.Value == 25 && settings.BarCount == 25,
+                "Font size, percentage opacity and bar count update their matching sliders and settings.");
+
+            window.SensitivityValue.Text = "1";
+            window.SensitivityValue.Text = "1.";
+            Require(window.SensitivityValue.Text == "1." && window.SensitivitySlider.Value == 1 && settings.Sensitivity == 1,
+                "A partial sensitivity value keeps its trailing decimal separator in the editor.");
+            window.SensitivityValue.Text = "1.2";
+            Require(window.SensitivityValue.Text == "1.2" && Math.Abs(window.SensitivitySlider.Value - 1.2) < 1e-9 &&
+                Math.Abs(settings.Sensitivity - 1.2) < 1e-9,
+                "A valid sensitivity value applies without padding the editor while typing.");
+            window.SensitivityValue.Text = "1.23";
+            Require(window.SensitivityValue.Text == "1.23" && Math.Abs(settings.Sensitivity - 1.2) < 1e-9,
+                "An off-step sensitivity value remains editable without changing the setting.");
+            window.SensitivityValue.Text = "1.25";
+            Require(window.SensitivitySlider.Value == 1.25 && settings.Sensitivity == 1.25,
+                "Correcting sensitivity to a legal step immediately updates the slider and the setting.");
+        }
+        finally
+        {
+            window.OptionsUpdated -= Apply;
+        }
+        Console.WriteLine("PASS  Numeric settings update their sliders immediately and allow partial or off-step text to be corrected");
+
+        void Apply(AppSettings updated)
+        {
+            settings = updated;
             window.SetSettings(settings);
         }
     }

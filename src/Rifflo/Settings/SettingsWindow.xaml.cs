@@ -1,7 +1,9 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -20,6 +22,7 @@ internal partial class SettingsWindow : Window
 
     private readonly double _minimumWidth;
     private readonly double _minimumHeight;
+    private readonly SliderValueEditor[] _sliderValueEditors;
     private AppSettings _settings = AppSettings.Defaults;
     private string[] _sources = [];
     private bool _sourceRefreshPending;
@@ -34,6 +37,14 @@ internal partial class SettingsWindow : Window
     public SettingsWindow()
     {
         InitializeComponent();
+        _sliderValueEditors =
+        [
+            new(TextWidthSlider, TextWidthValue, "0.##"),
+            new(FontSizeSlider, FontSizeValue, "0"),
+            new(OpacitySlider, OpacityValue, "0"),
+            new(BarCountSlider, BarCountValue, "0"),
+            new(SensitivitySlider, SensitivityValue, "0.00")
+        ];
         ObsBrowserSourceUrl.Text = ObsBrowserSource.Url;
         _minimumWidth = MinWidth;
         _minimumHeight = MinHeight;
@@ -91,7 +102,7 @@ internal partial class SettingsWindow : Window
         SetColorButton(BarColorButton, settings.BarColor);
         if (rebuildSources)
             PopulateSources();
-        UpdateLabels(settings);
+        SpectrumOptions.IsEnabled = settings.SpectrumEnabled;
         _synchronizing = false;
     }
 
@@ -306,16 +317,6 @@ internal partial class SettingsWindow : Window
         }
     }
 
-    private void UpdateLabels(AppSettings settings)
-    {
-        TextWidthValue.Text = $"{settings.TextWidth:0.##} DIP";
-        FontSizeValue.Text = $"{settings.FontSize:0} DIP";
-        OpacityValue.Text = $"{settings.Opacity:P0}";
-        BarCountValue.Text = $"{settings.BarCount}";
-        SensitivityValue.Text = $"{settings.Sensitivity:0.00}×";
-        SpectrumOptions.IsEnabled = settings.SpectrumEnabled;
-    }
-
     private void ChooseTextColor(object sender, RoutedEventArgs args) => ChooseColor(_settings.TextColor, color => _settings with { TextColor = color });
     private void ChooseBarColor(object sender, RoutedEventArgs args) => ChooseColor(_settings.BarColor, color => _settings with { BarColor = color });
 
@@ -354,7 +355,97 @@ internal partial class SettingsWindow : Window
     }
 
     private void DefaultPosition_Click(object sender, RoutedEventArgs args) => ResetPosition?.Invoke();
-    private void ResetDefaults_Click(object sender, RoutedEventArgs args) => ResetAll?.Invoke();
+
+    private void ResetDefaults_Click(object sender, RoutedEventArgs args)
+    {
+        ResetAll?.Invoke();
+        foreach (var editor in _sliderValueEditors)
+            editor.ShowSliderValue();
+    }
+
+    private sealed class SliderValueEditor
+    {
+        private readonly Slider _slider;
+        private readonly TextBox _input;
+        private readonly string _format;
+        private bool _showingSliderValue;
+        private bool _applyingInput;
+
+        public SliderValueEditor(Slider slider, TextBox input, string format)
+        {
+            _slider = slider;
+            _input = input;
+            _format = format;
+            _slider.ValueChanged += (_, _) =>
+            {
+                if (!_applyingInput)
+                    ShowSliderValue();
+            };
+            _input.TextChanged += ApplyInput;
+            _input.PreviewMouseLeftButtonDown += (_, args) =>
+            {
+                if (!_input.IsKeyboardFocusWithin && _input.Focus())
+                    args.Handled = true;
+            };
+            _input.GotKeyboardFocus += (_, _) => _input.SelectAll();
+            _input.LostKeyboardFocus += (_, _) => ShowSliderValue();
+            ShowSliderValue();
+        }
+
+        public void ShowSliderValue()
+        {
+            var formatted = _slider.Value.ToString(_format, CultureInfo.InvariantCulture);
+            if (_input.Text == formatted)
+                return;
+
+            _showingSliderValue = true;
+            try
+            {
+                _input.Text = formatted;
+            }
+            finally
+            {
+                _showingSliderValue = false;
+            }
+        }
+
+        private void ApplyInput(object sender, TextChangedEventArgs args)
+        {
+            if (_showingSliderValue || !_input.IsEnabled || !TryReadInput(out var value))
+                return;
+
+            // The slider applies and saves the change through OptionsChanged. Keep the typed text during that round trip.
+            _applyingInput = true;
+            try
+            {
+                _slider.Value = value;
+            }
+            finally
+            {
+                _applyingInput = false;
+            }
+        }
+
+        private bool TryReadInput(out double value)
+        {
+            value = default;
+            var text = _input.Text.AsSpan();
+            if (text.IsEmpty || !char.IsAsciiDigit(text[^1]))
+                return false;
+
+            var minimum = (decimal)_slider.Minimum;
+            var step = (decimal)_slider.TickFrequency;
+            var point = text.IndexOf('.');
+            // Reject extra fractional digits before parsing can round them to a valid tick.
+            if ((point >= 0 && text[(point + 1)..].TrimEnd('0').Length > Math.Max(minimum.Scale, step.Scale)) ||
+                !decimal.TryParse(text, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var number) ||
+                number < minimum || number > (decimal)_slider.Maximum || (number - minimum) % step != 0)
+                return false;
+
+            value = (double)number;
+            return true;
+        }
+    }
 
     private sealed record DialogOwner(nint Handle) : Forms.IWin32Window;
 }

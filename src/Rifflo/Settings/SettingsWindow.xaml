@@ -42,10 +42,38 @@
             <Setter Property="VerticalAlignment" Value="Center" />
             <Setter Property="Margin" Value="0,5,9,5" />
         </Style>
-        <Style x:Key="Value" TargetType="TextBlock">
+        <Style x:Key="SliderValueUnit" TargetType="TextBlock">
             <Setter Property="Foreground" Value="#486080" />
-            <Setter Property="TextAlignment" Value="Right" />
+            <Setter Property="Margin" Value="3,0,0,0" />
             <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="IsHitTestVisible" Value="False" />
+            <Style.Triggers>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Foreground" Value="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="SliderValueInput" TargetType="TextBox">
+            <Setter Property="Foreground" Value="#365477" />
+            <Setter Property="Background" Value="#F8FAFE" />
+            <Setter Property="BorderBrush" Value="#CAD7E9" />
+            <Setter Property="Padding" Value="3,0" />
+            <Setter Property="MinHeight" Value="24" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="TextAlignment" Value="Right" />
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="BorderBrush" Value="#6A8DBB" />
+                </Trigger>
+                <Trigger Property="IsKeyboardFocused" Value="True">
+                    <Setter Property="Background" Value="White" />
+                    <Setter Property="BorderBrush" Value="#315D99" />
+                </Trigger>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Foreground" Value="{DynamicResource {x:Static SystemColors.GrayTextBrushKey}}" />
+                </Trigger>
+            </Style.Triggers>
         </Style>
         <Style x:Key="Heading" TargetType="TextBlock">
             <Setter Property="FontSize" Value="15" />
@@ -124,7 +152,7 @@
                                   Content="启用 60 帧动画" Checked="OptionsChanged" Unchecked="OptionsChanged" />
                         <Grid>
                             <Grid.RowDefinitions><RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition /></Grid.RowDefinitions>
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="106" /><ColumnDefinition /><ColumnDefinition Width="57" /></Grid.ColumnDefinitions>
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="106" /><ColumnDefinition /><ColumnDefinition Width="70" /></Grid.ColumnDefinitions>
                             <TextBlock Text="悬浮窗布局" Style="{StaticResource Label}" />
                             <ComboBox x:Name="LayoutOption" AutomationProperties.Name="悬浮窗布局" AutomationProperties.AutomationId="Layout"
                                       Grid.Column="1" Grid.ColumnSpan="2" SelectedValuePath="Tag" SelectionChanged="OptionsChanged" Margin="0,0,0,6">
@@ -137,7 +165,11 @@
                             <Slider x:Name="TextWidthSlider" AutomationProperties.Name="文字显示宽度（DIP）" AutomationProperties.AutomationId="TextWidth"
                                     Grid.Row="1" Grid.Column="1" Minimum="{x:Static settings:AppSettings.MinimumTextWidth}" Maximum="{x:Static settings:AppSettings.MaximumTextWidth}"
                                     TickFrequency="1" LargeChange="20" ValueChanged="OptionsChanged" />
-                            <TextBlock x:Name="TextWidthValue" Grid.Row="1" Grid.Column="2" Style="{StaticResource Value}" />
+                            <DockPanel Grid.Row="1" Grid.Column="2">
+                                <TextBlock DockPanel.Dock="Right" Text="DIP" Style="{StaticResource SliderValueUnit}" />
+                                <TextBox x:Name="TextWidthValue" AutomationProperties.Name="文字显示宽度（DIP）"
+                                         AutomationProperties.AutomationId="TextWidthValue" Style="{StaticResource SliderValueInput}" />
+                            </DockPanel>
                             <TextBlock Text="长文本滚动方式" Grid.Row="2" Style="{StaticResource Label}" />
                             <ComboBox x:Name="ScrollModeOption" AutomationProperties.Name="长文本滚动方式" AutomationProperties.AutomationId="ScrollMode"
                                       Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" SelectedValuePath="Tag" SelectionChanged="OptionsChanged" Margin="0,6,0,6">
@@ -147,11 +179,19 @@
                             <TextBlock Text="字号" Grid.Row="3" Style="{StaticResource Label}" />
                             <Slider x:Name="FontSizeSlider" AutomationProperties.Name="字号" AutomationProperties.AutomationId="FontSize"
                                     Grid.Row="3" Grid.Column="1" Minimum="12" Maximum="36" TickFrequency="1" ValueChanged="OptionsChanged" />
-                            <TextBlock x:Name="FontSizeValue" Grid.Row="3" Grid.Column="2" Style="{StaticResource Value}" />
+                            <DockPanel Grid.Row="3" Grid.Column="2">
+                                <TextBlock DockPanel.Dock="Right" Text="DIP" Style="{StaticResource SliderValueUnit}" />
+                                <TextBox x:Name="FontSizeValue" AutomationProperties.Name="字号（DIP）"
+                                         AutomationProperties.AutomationId="FontSizeValue" Style="{StaticResource SliderValueInput}" />
+                            </DockPanel>
                             <TextBlock Text="不透明度" Grid.Row="4" Style="{StaticResource Label}" />
                             <Slider x:Name="OpacitySlider" AutomationProperties.Name="不透明度" AutomationProperties.AutomationId="Opacity"
                                     Grid.Row="4" Grid.Column="1" Minimum="20" Maximum="100" TickFrequency="1" ValueChanged="OptionsChanged" />
-                            <TextBlock x:Name="OpacityValue" Grid.Row="4" Grid.Column="2" Style="{StaticResource Value}" />
+                            <DockPanel Grid.Row="4" Grid.Column="2">
+                                <TextBlock DockPanel.Dock="Right" Text="%" Style="{StaticResource SliderValueUnit}" />
+                                <TextBox x:Name="OpacityValue" AutomationProperties.Name="不透明度（百分比）"
+                                         AutomationProperties.AutomationId="OpacityValue" Style="{StaticResource SliderValueInput}" />
+                            </DockPanel>
                             <TextBlock Text="文字颜色" Grid.Row="5" Style="{StaticResource Label}" />
                             <Button x:Name="TextColorButton" AutomationProperties.Name="文字颜色" AutomationProperties.AutomationId="TextColor"
                                     Grid.Row="5" Grid.Column="1" Grid.ColumnSpan="2" HorizontalAlignment="Left" Click="ChooseTextColor" />
@@ -169,11 +209,16 @@
                             <TextBlock Text="柱数" Style="{StaticResource Label}" />
                             <Slider x:Name="BarCountSlider" AutomationProperties.Name="柱数" AutomationProperties.AutomationId="BarCount"
                                     Grid.Column="1" Minimum="8" Maximum="32" TickFrequency="1" ValueChanged="OptionsChanged" />
-                            <TextBlock x:Name="BarCountValue" Grid.Column="2" Style="{StaticResource Value}" />
+                            <TextBox x:Name="BarCountValue" AutomationProperties.Name="柱数" AutomationProperties.AutomationId="BarCountValue"
+                                     Grid.Column="2" Style="{StaticResource SliderValueInput}" />
                             <TextBlock Text="灵敏度" Grid.Row="1" Style="{StaticResource Label}" />
                             <Slider x:Name="SensitivitySlider" AutomationProperties.Name="灵敏度" AutomationProperties.AutomationId="Sensitivity"
                                     Grid.Row="1" Grid.Column="1" Minimum="0.25" Maximum="3" TickFrequency="0.05" SmallChange="0.05" ValueChanged="OptionsChanged" />
-                            <TextBlock x:Name="SensitivityValue" Grid.Row="1" Grid.Column="2" Style="{StaticResource Value}" />
+                            <DockPanel Grid.Row="1" Grid.Column="2">
+                                <TextBlock DockPanel.Dock="Right" Text="×" Style="{StaticResource SliderValueUnit}" />
+                                <TextBox x:Name="SensitivityValue" AutomationProperties.Name="灵敏度（倍）"
+                                         AutomationProperties.AutomationId="SensitivityValue" Style="{StaticResource SliderValueInput}" />
+                            </DockPanel>
                             <TextBlock Text="频谱颜色" Grid.Row="2" Style="{StaticResource Label}" />
                             <Button x:Name="BarColorButton" AutomationProperties.Name="频谱颜色" AutomationProperties.AutomationId="BarColor"
                                     Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" HorizontalAlignment="Left" Click="ChooseBarColor" />
