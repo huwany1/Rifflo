@@ -6,13 +6,13 @@ Rifflo 是 Windows 11 x64 上的透明歌曲悬浮窗。播放音乐时，歌名
 
 ## 快速开始
 
-1. 下载 Windows 11 x64 便携包。[下载 Rifflo 1.0.0 ZIP](https://github.com/huwany1/Rifflo/releases/download/v1.0.0/Rifflo-1.0.0-win-x64.zip)
-2. 选择“解压到当前文件夹”，解压工具会自动创建 `Rifflo-1.0.0-win-x64` 文件夹。打开它，双击 `Rifflo.exe`，按 Windows 提示授予管理员权限。程序自带 .NET 桌面运行时。
+1. 下载 Windows 11 x64 便携包。[下载 Rifflo 1.0.5 ZIP](https://github.com/huwany1/Rifflo/releases/download/v1.0.5/Rifflo-1.0.5-win-x64.zip)
+2. 选择“解压到当前文件夹”，解压工具会自动创建 `Rifflo-1.0.5-win-x64` 文件夹。打开它，双击 `Rifflo.exe`，按 Windows 提示授予管理员权限。程序自带 .NET 桌面运行时，同目录的 `使用手册.txt` 介绍了常用操作。
 3. 在播放器里播放一首歌，悬浮窗默认出现在主屏左下角。双击系统托盘里的 Rifflo 图标可打开设置，即使没有播放音乐，也能预览外观。
 
 升级时，先通过托盘菜单退出旧版，再打开新目录里的 `Rifflo.exe`。新版本会继续使用原来的设置。
 
-可下载 [SHA-256 校验文件](https://github.com/huwany1/Rifflo/releases/download/v1.0.0/Rifflo-1.0.0-win-x64.zip.sha256)，也可在 [GitHub Releases](https://github.com/huwany1/Rifflo/releases) 查看其他版本。
+可下载 [SHA-256 校验文件](https://github.com/huwany1/Rifflo/releases/download/v1.0.5/Rifflo-1.0.5-win-x64.zip.sha256)，也可在 [GitHub Releases](https://github.com/huwany1/Rifflo/releases) 查看其他版本。
 
 ## 调整悬浮窗
 
