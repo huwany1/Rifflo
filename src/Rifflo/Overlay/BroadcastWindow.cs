@@ -174,6 +174,10 @@ internal sealed class BroadcastWindow : IDisposable
 
     private void Render()
     {
+        // A detached visual can pick up the desktop DPI again when WPF initializes a window.
+        var dpi = VisualTreeHelper.GetDpi(_canvas);
+        if (dpi.DpiScaleX != 1 || dpi.DpiScaleY != 1)
+            VisualTreeHelper.SetRootDpi(_canvas, new DpiScale(1, 1));
         _canvas.Measure(CanvasSize);
         _canvas.Arrange(new Rect(CanvasSize));
         _canvas.UpdateLayout();

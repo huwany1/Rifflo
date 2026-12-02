@@ -21,6 +21,7 @@ internal sealed class CaptionPanel : FrameworkElement
     private double _fontSize = 20;
     private double _targetWidth = 260;
     private double _viewportWidth;
+    private double _measuredHeightLimit = double.NaN;
     private Brush _foreground = Brushes.White;
     private CaptionScrollMode _mode;
     private CaptionDrawing? _line;
@@ -159,7 +160,23 @@ internal sealed class CaptionPanel : FrameworkElement
 
     private double SelectLine(double width, double pixelsPerDip)
     {
-        _staticLine ??= CaptionDrawing.Create(_title, _artist, _fontSize, _foreground, pixelsPerDip);
+        var heightLimit = Height;
+        if (!_measuredHeightLimit.Equals(heightLimit))
+        {
+            _measuredHeightLimit = heightLimit;
+            _staticLine = _marqueeLine = _fittedLine = null;
+            _restart = true;
+        }
+
+        if (_staticLine is null)
+        {
+            var natural = CaptionDrawing.Create(_title, _artist, _fontSize, _foreground, pixelsPerDip);
+            // Broadcast reserves a fixed caption height. Fit tall glyphs before deciding whether to scroll.
+            _staticLine = natural.Width > 0 && natural.Height > heightLimit
+                ? natural.ScaleTo(natural.Width * heightLimit / natural.Height, heightLimit)
+                : natural;
+        }
+
         var line = _staticLine;
         if (width > 0 && line.Width > width + 1e-6)
         {

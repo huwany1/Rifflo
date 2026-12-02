@@ -172,10 +172,10 @@ function Get-TrackSummary($Samples, [int]$TestPid, [int[]]$OwnedPids, [int[]]$Ot
     if (!$Samples.Count) { return $null }
     $last = $Samples[-1]
     $match = $last.audioMatch
-    $proof = if ($match) { $match.ownershipEvidence }
-    $root = if ($proof) { $proof.selectedExactRoot }
+    $proof = if ($match -and $match.PSObject.Properties['ownershipEvidence']) { $match.ownershipEvidence }
+    $exactCandidate = if ($proof) { $proof.selectedExactRoot }
     $targetId = if ($match) { $match.targetProcessId }
-    $rootId = if ($root) { $root.processId }
+    $rootId = if ($match -and $match.approved -and $match.recording) { $match.instanceProcessId }
     $result = [ordered]@{
         source = $last.source
         mode = $last.spectrumMode
@@ -189,6 +189,7 @@ function Get-TrackSummary($Samples, [int]$TestPid, [int[]]$OwnedPids, [int[]]$Ot
         targetPid = $targetId
         rootPid = $rootId
         rootClass = if ($rootId -eq $TestPid) { 'test-browser' } elseif ($rootId -in $OwnedPids) { 'test-descendant' } elseif ($rootId -in $OtherEdgePids) { 'pre-existing-edge' } elseif ($rootId) { 'outside-test-tree' } else { 'none' }
+        exactCandidatePid = if ($exactCandidate) { $exactCandidate.processId }
         endpointPids = if ($match) { @($match.sessions | ForEach-Object { $_.processId }) } else { @() }
         latestBands = $last.bands
     }

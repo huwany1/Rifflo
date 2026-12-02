@@ -231,6 +231,21 @@ internal static class Program
             Check(shorter.Height, veryLong.Height, $"{formattingMode} keeps long fields on a single line", tolerance: 5);
             VerifyEndGlyph(veryLong, 160, 1);
         }
+
+        const string stackedMarks = "A\u0301\u0308\u0305\u0301\u0308\u0305\u0301\u0308\u0305";
+        const int outputHeight = 63;
+        var tall = CaptionDrawing.Create(stackedMarks, "Q", 36, Brushes.White, 1);
+        Require(tall.Height > outputHeight, "stacked combining marks exceed the fixed broadcast caption height");
+        using var frames = new OverlayFrameClock();
+        var fixedCaption = new CaptionPanel(frames) { Height = outputHeight };
+        VisualTreeHelper.SetRootDpi(fixedCaption, new DpiScale(1, 1));
+        fixedCaption.SetAppearance(36, Brushes.White);
+        fixedCaption.SetTrack(stackedMarks, "Q");
+        Arrange(fixedCaption);
+        Check(tall.Width * outputHeight / tall.Height, fixedCaption.ContentWidth, "fixed height preserves the full caption with uniform scaling");
+        fixedCaption.ClearValue(FrameworkElement.HeightProperty);
+        Arrange(fixedCaption);
+        Check(tall.Width, fixedCaption.ContentWidth, "automatic height restores the full desktop caption size");
     }
 
     private static void VerifyEndGlyph(CaptionDrawing line, double viewportWidth, double pixelsPerDip)

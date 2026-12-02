@@ -15,6 +15,9 @@ var tests = new (string Name, Func<Task> Check)[]
     ("A pending media manager request times out and a new manager can start", CheckPendingStartupRecovery),
     ("Hung media activations and their cancellations share a bounded retry budget", CheckStartupActivationLimit),
     ("Transient media manager startup errors recover without leaving old subscriptions", CheckStartupRecovery),
+    ("A failed session-list notification clears the old selection and reconnects", CheckSessionListReadRecovery),
+    ("A failed current-session notification still applies the new selection after reconnecting", CheckCurrentReadRecovery),
+    ("Media manager requests that outlive startup count toward the reconnect limit", CheckReconnectActivationLimit),
     ("Repeated media startup errors back off and disposal cancels the wait", CheckStartupDisposal),
     ("Disposal abandons a pending media manager request without waiting for WinRT cancellation", CheckStartupRequestDisposal),
     ("Slow and late current metadata can recover, but obsolete results cannot overwrite it", CheckMetadata),
@@ -174,6 +177,94 @@ static async Task CheckStartupDisposal()
     await fixture.Monitor.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(1));
     Require(startup.IsCanceled && attempts.Count == 3 && failures.SequenceEqual([true]),
         "Cancel startup and its retry delay on exit without reporting recovery.");
+}
+
+static async Task CheckSessionListReadRecovery()
+{
+    var original = new Session("Original track", "Original.Player");
+    var replacement = new Session("Replacement track", "Replacement.Player");
+    var replacementManager = new Manager { Current = replacement, Sessions = [replacement] };
+    var reconnect = new Operation<Manager>();
+    await using var fixture = new Fixture(original);
+    await fixture.Start();
+    await fixture.WaitFor(state => state.Title == "Original track" && state.AudioEligible);
+
+    fixture.SessionManager.GetSessionList = () => throw new InvalidOperationException("Media session list unavailable");
+    fixture.SessionManager.Request = () => reconnect;
+    fixture.SessionManager.NotifySessions();
+    try
+    {
+        await reconnect.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        Require(fixture.State is { State: PlayState.None, Title.Length: 0, AudioEligible: false } &&
+            fixture.Monitor.Sources.Count == 0 && original.SubscriptionCount == 0 && fixture.SessionManager.SubscriptionCount == 0,
+            "Clear the unavailable track, its audio eligibility, source list and old subscriptions before reconnecting.");
+    }
+    finally { reconnect.Complete(replacementManager); }
+
+    await fixture.WaitFor(state => state.Title == "Replacement track" && state.AudioEligible);
+    Require(fixture.Monitor.Sources.SequenceEqual(["Replacement.Player"]) && replacement.SubscriptionCount == 2,
+        "Restore the new track and sources without another notification.");
+}
+
+static async Task CheckCurrentReadRecovery()
+{
+    var original = new Session("Original track", "Original.Player");
+    var replacement = new Session("Replacement track", "Replacement.Player");
+    await using var fixture = new Fixture(original, replacement);
+    await fixture.Start();
+    await fixture.WaitFor(state => state.Title == "Original track");
+
+    int reads = 0;
+    fixture.SessionManager.GetCurrent = () => Interlocked.Increment(ref reads) == 1
+        ? throw new InvalidOperationException("The current session is temporarily unavailable") : replacement;
+    fixture.SessionManager.ChangeCurrent(replacement);
+
+    await fixture.WaitFor(state => state.Title == "Replacement track" && state.AudioEligible);
+    Require(reads == 2 && original.SubscriptionCount == 2 && replacement.SubscriptionCount == 2 &&
+        fixture.SessionManager.SubscriptionCount == 2,
+        "Recover the current selection and subscribe once even when the same manager is returned again.");
+}
+
+static async Task CheckReconnectActivationLimit()
+{
+    var first = new Operation<Manager>();
+    var secondCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var second = new Operation<Manager> { OnCancel = () => secondCancellation.TrySetResult() };
+    var original = new Session("Original track");
+    var replacement = new Session("Replacement track");
+    var replacementManager = new Manager { Current = replacement, Sessions = [replacement] };
+    await using var fixture = new Fixture(original);
+    int attempts = 0;
+    fixture.SessionManager.Request = () => Interlocked.Increment(ref attempts) switch
+    {
+        1 => first,
+        2 => Operation<Manager>.Ready(fixture.SessionManager),
+        3 => second,
+        _ => Operation<Manager>.Ready(replacementManager)
+    };
+
+    try
+    {
+        await fixture.Monitor.StartAsync().WaitAsync(TimeSpan.FromSeconds(8));
+        await fixture.WaitFor(state => state.Title == "Original track");
+        fixture.SessionManager.GetSessionList = () => throw new InvalidOperationException("The media manager disconnected");
+        fixture.SessionManager.NotifySessions();
+        await secondCancellation.Task.WaitAsync(TimeSpan.FromSeconds(8));
+        await Task.Delay(1350);
+        Require(attempts == 3 && first.CancelCalls == 1 && second.CancelCalls == 1 && fixture.State.Title.Length == 0,
+            "The stuck startup request and reconnect request occupy both slots even after a manager connected successfully.");
+
+        first.Complete(fixture.SessionManager);
+        await fixture.WaitFor(state => state.Title == "Replacement track");
+        Require(attempts == 4 && fixture.SessionManager.SubscriptionCount == 0,
+            "A released slot allows a new activation without reattaching the outdated manager.");
+    }
+    finally
+    {
+        if (!first.AsTask().IsCompleted)
+            first.Complete(fixture.SessionManager);
+        second.Complete(replacementManager);
+    }
 }
 
 static async Task CheckStartupRequestDisposal()

@@ -183,6 +183,7 @@ internal static class BroadcastRenderingChecks
         output.SetBands([]);
         Capture();
         var paused = Inspect(Green);
+        var pausedPixels = ReadCapture();
         Require(paused.CaptionPixels > 20 && paused.CaptionHash != waiting.CaptionHash && paused.CaptionHash != playing.CaptionHash,
             "Pause must render its own static message.");
         Require(paused.FirstSpectrumX == waiting.FirstSpectrumX && Math.Abs(paused.FirstSpectrumX - playing.FirstSpectrumX) <= 1 &&
@@ -278,10 +279,14 @@ internal static class BroadcastRenderingChecks
             output.SetPlayback(BroadcastPlayback.Paused);
             output.SetBands([]);
             var updated = CaptureMode(BroadcastBackground.Green, "on-screen, covered after pause");
+            var samePauseSpectrum = Enumerable.Range(0, height).All(row =>
+                pausedPixels.AsSpan(row * width + SpectrumStart, width - SpectrumStart)
+                    .SequenceEqual(updated[1].Pixels.AsSpan(row * width + SpectrumStart, width - SpectrumStart)));
             Require(updated[1].Success && updated[1].Summary.CaptionPixels > 20 &&
-                updated[1].Summary.SpectrumPixels == paused.SpectrumPixels &&
+                samePauseSpectrum &&
                 updated[1].Summary.CaptionHash != exposed[BroadcastBackground.Green][1].Summary.CaptionHash,
-                "PrintWindow must read newly updated pure-color pixels while the source stays fully covered.");
+                $"PrintWindow must read newly updated pure-color pixels while the source stays fully covered. Expected pause {paused}; " +
+                $"playing {exposed[BroadcastBackground.Green][1].Summary}; captured pause {updated[1].Summary}.");
             Console.WriteLine("PrintWindow checks passed: the layered pure-color source stays capturable and updates behind the opaque fixture.");
 
             (bool Success, int[] Pixels, PixelSummary Summary)[] CaptureMode(BroadcastBackground mode, string position)

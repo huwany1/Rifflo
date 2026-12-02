@@ -2,7 +2,7 @@ using System.Text.Json.Serialization;
 
 namespace Rifflo.Settings;
 
-public sealed record OverlayPosition(int X, int Y)
+public sealed record OverlayPosition([property: JsonRequired] int X, [property: JsonRequired] int Y)
 {
     [JsonConverter(typeof(MonitorIdSettingConverter))]
     public string? MonitorId { get; init; }
@@ -38,15 +38,23 @@ public sealed record AppSettings
     public const double MaximumTextWidth = 640;
     public static AppSettings Defaults { get; } = new();
 
+    [JsonConverter(typeof(ShowArtistSettingConverter))]
     public bool ShowArtist { get; init; } = true;
+    [JsonConverter(typeof(FontSizeSettingConverter))]
     public double FontSize { get; init; } = 20;
+    [JsonConverter(typeof(TextColorSettingConverter))]
     public string TextColor { get; init; } = "#F5F7FA";
+    [JsonConverter(typeof(BarColorSettingConverter))]
     public string BarColor { get; init; } = "#FFFFFF";
+    [JsonConverter(typeof(OpacitySettingConverter))]
     public double Opacity { get; init; } = 0.95;
+    [JsonConverter(typeof(BarCountSettingConverter))]
     public int BarCount { get; init; } = 32;
+    [JsonConverter(typeof(SpectrumEnabledSettingConverter))]
     public bool SpectrumEnabled { get; init; } = true;
     [JsonConverter(typeof(LiveCaptureEnabledSettingConverter))]
     public bool LiveCaptureEnabled { get; init; } = true;
+    [JsonConverter(typeof(SensitivitySettingConverter))]
     public double Sensitivity { get; init; } = 1;
     [JsonConverter(typeof(LayoutSettingConverter))]
     public OverlayLayout Layout { get; init; } = OverlayLayout.SpectrumAbove;
@@ -56,9 +64,11 @@ public sealed record AppSettings
     public CaptionScrollMode ScrollMode { get; init; } = CaptionScrollMode.Loop;
     [JsonConverter(typeof(AnimationFrameRateSettingConverter))]
     public int AnimationFrameRate { get; init; } = DefaultAnimationFrameRate;
+    [JsonConverter(typeof(PositionSettingConverter))]
     public OverlayPosition? Position { get; init; }
     [JsonConverter(typeof(PositionLockedSettingConverter))]
     public bool PositionLocked { get; init; }
+    [JsonConverter(typeof(TopmostSettingConverter))]
     public bool Topmost { get; init; } = true;
     [JsonConverter(typeof(BroadcastCaptureEnabledSettingConverter))]
     public bool BroadcastCaptureEnabled { get; init; }
@@ -66,6 +76,7 @@ public sealed record AppSettings
     public BroadcastBackground BroadcastBackground { get; init; }
     [JsonConverter(typeof(ObsBrowserSourceEnabledSettingConverter))]
     public bool ObsBrowserSourceEnabled { get; init; }
+    [JsonConverter(typeof(PreferredSourceSettingConverter))]
     public string PreferredSource { get; init; } = "";
 
     public AppSettings Normalize() => this with

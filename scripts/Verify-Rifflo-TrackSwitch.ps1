@@ -91,10 +91,17 @@ function Wait-Release([string]$Title, [bool]$Visible = $true, [bool]$Capturing =
 }
 
 function Check-Visibility([string]$Label, [long]$Start, [long]$End) {
-    $events = @(Read-Lines $windowsPath | Where-Object { $_['stopwatchTimestamp'] -ge $Start -and $_['stopwatchTimestamp'] -le $End })
+    $records = @(Read-Lines $windowsPath)
+    $watchingCurrentProcess = @($records | Where-Object { $_['watchingPid'] -eq $release.Id }).Count -gt 0
+    $watcherRunning = !$watcher.HasExited
+    $events = @($records | Where-Object { $_['stopwatchTimestamp'] -ge $Start -and $_['stopwatchTimestamp'] -le $End })
     $realHidden = @($events | Where-Object { $_.title -eq 'Rifflo 桌面悬浮窗' -and !$_.visible }).Count
     $previewShown = @($events | Where-Object { $_.title -eq 'Rifflo 外观预览' -and $_.visible }).Count
-    Add-Assertion "$Label continuously shows the real window with zero sample previews" ($realHidden -eq 0 -and $previewShown -eq 0) @{ realHidden = $realHidden; previewShown = $previewShown }
+    Add-Assertion "$Label continuously shows the real window with zero sample previews" `
+        ($watchingCurrentProcess -and $watcherRunning -and $realHidden -eq 0 -and $previewShown -eq 0) @{
+            watchingCurrentProcess = $watchingCurrentProcess; watcherRunning = $watcherRunning
+            realHidden = $realHidden; previewShown = $previewShown
+        }
 }
 
 function Check-Switch([string]$Label, [long]$Start, $Before, $After, [int]$ExpectedBandSide = 0) {
@@ -300,7 +307,10 @@ try {
     $release = Start-Release
     $watcher = Start-Process -FilePath $script:fixture -ArgumentList @('--watch-visibility', $release.Id, "`"$windowsPath`"") `
         -WindowStyle Hidden -PassThru
-    Wait-Observation 'native window event watcher' { @(Read-Lines $windowsPath) } { param($w) @($w).Count -gt 0 } 6 | Out-Null
+    Wait-Observation 'native window event watcher' {
+        if ($watcher.HasExited) { throw "Native window event watcher exited with code $($watcher.ExitCode)." }
+        Read-Lines $windowsPath | Where-Object { $_['watchingPid'] -eq $release.Id } | Select-Object -First 1
+    } { $true } 6 | Out-Null
     if (!$SettingsClosed) {
         $secondary = Start-Release
         if (!$secondary.WaitForExit(5000) -or $secondary.ExitCode -ne 0) { throw 'The second launch did not open the isolated settings instance.' }

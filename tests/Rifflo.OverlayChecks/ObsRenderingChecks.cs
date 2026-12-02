@@ -179,6 +179,17 @@ internal static class ObsRenderingChecks
             inBar = filled;
         }
         Require(barRuns == 8, $"The wider text viewport must place eight half-opacity white bars at the updated baseline. Found {barRuns}.");
+
+        output.ApplySettings(settings with { FontSize = 36, TextWidth = 190.4, BarColor = "#FF0000", Opacity = 1 });
+        output.SetBands(ReadOnlySpan<float>.Empty);
+        output.SetPlayback(BroadcastPlayback.Playing, "Scale check", "", "fixture", revision: 4);
+        var fixedDpi = Frame();
+        const int firstBarCenter = 218;
+        const int rowAfterSpectrum = 71;
+        Require(fixedDpi.Length == Width * Height * 4 &&
+            fixedDpi[((rowAfterSpectrum - 1) * Width + firstBarCenter) * 4 + 3] == 255 &&
+            fixedDpi[(rowAfterSpectrum * Width + firstBarCenter) * 4 + 3] == 0,
+            "The 640×128 frame must place the spectrum on the same whole-pixel baseline at any desktop scale.");
         Console.WriteLine("OBS WPF appearance checks passed. All four layouts, artist/spectrum visibility, font, caption width, color, bar count, pause and resume updated in one source.");
 
         byte[] Present(BroadcastPlayback playback, double seconds, long revision, string artist, bool silent = false)

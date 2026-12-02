@@ -108,9 +108,10 @@ namespace Windows.Media.Control
         public required IReadOnlyList<Session> Sessions { get; init; }
         public required Session Current { get; set; }
         public Func<IAsyncOperation<Manager>>? Request { get; set; }
+        public Func<IReadOnlyList<Session>>? GetSessionList { get; set; }
         public Func<Session>? GetCurrent { get; set; }
         public static IAsyncOperation<Manager> RequestAsync() => Instance.Request?.Invoke() ?? Operation<Manager>.Ready(Instance);
-        public IReadOnlyList<Session> GetSessions() => Sessions;
+        public IReadOnlyList<Session> GetSessions() => GetSessionList?.Invoke() ?? Sessions;
         public Session GetCurrentSession() => GetCurrent?.Invoke() ?? Current;
         public event Action<Manager, SessionsChangedEventArgs>? SessionsChanged;
         public event Action<Manager, CurrentSessionChangedEventArgs>? CurrentSessionChanged;

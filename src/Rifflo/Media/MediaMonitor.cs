@@ -86,7 +86,8 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     {
         try
         {
-            await InitializeSessionsAsync().ConfigureAwait(false);
+            var retiringActivations = new List<Task>(MaximumPendingActivations);
+            await InitializeSessionsAsync(retiringActivations).ConfigureAwait(false);
             if (Volatile.Read(ref disposed) != 0)
                 return;
 
@@ -98,6 +99,14 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
                     break;
 
                 try { update(); }
+                catch (SessionManagerReadException error)
+                {
+                    Debug.WriteLine(error);
+                    DetachSessions();
+                    PublishSelection(Stopwatch.GetTimestamp());
+                    PublishSources();
+                    await InitializeSessionsAsync(retiringActivations, reconnecting: true).ConfigureAwait(false);
+                }
                 catch (Exception error) { Debug.WriteLine(error); }
             }
         }
@@ -118,12 +127,18 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         }
     }
 
-    private async Task InitializeSessionsAsync()
+    private async Task InitializeSessionsAsync(List<Task> retiringActivations, bool reconnecting = false)
     {
         var token = lifetime.Token;
-        var retiringActivations = new List<Task>(MaximumPendingActivations);
         int retryDelay = InitialConnectionRetryDelay;
-        bool failed = false;
+        bool failed = reconnecting;
+        if (reconnecting)
+        {
+            StartupFailureChanged?.Invoke(true);
+            await Task.Delay(retryDelay, token).ConfigureAwait(false);
+            retryDelay *= 2;
+        }
+
         while (true)
         {
             token.ThrowIfCancellationRequested();
@@ -222,7 +237,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
 
     private void RefreshSessions(long observedAt)
     {
-        var all = manager!.GetSessions().ToHashSet()
+        var all = ReadSessionManager(static manager => manager.GetSessions().ToHashSet())
             .Select(handle => (Handle: handle, Source: sessions.TryGetValue(handle, out var existing) && existing.Source.Length != 0
                 ? existing.Source : ReadSource(handle)))
             .ToArray();
@@ -316,7 +331,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
 
     private void RefreshCurrent()
     {
-        var current = manager!.GetCurrentSession();
+        var current = ReadSessionManager(static manager => manager.GetCurrentSession());
         if (current is null)
         {
             currentId = null;
@@ -327,6 +342,12 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         // identity only tells us which tracked session is current when the app has exactly one.
         currentId = sessions.TryGetValue(current, out var tracked) ? tracked.Id :
             MediaSelection.FindUniqueSource(sessions.Values.Select(session => session.Candidate), ReadSource(current));
+    }
+
+    private T ReadSessionManager<T>(Func<SessionManager, T> read)
+    {
+        try { return read(manager!); }
+        catch (Exception error) { throw new SessionManagerReadException(error); }
     }
 
     private void PlaybackInfoChanged(MediaSession sender, PlaybackInfoChangedEventArgs args) => PostTimed(observedAt =>
@@ -775,6 +796,8 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     }
 
     private enum MetadataReadOutcome { Finished, TimedOut }
+
+    private sealed class SessionManagerReadException(Exception inner) : Exception("Could not read the media session manager.", inner);
 
     private sealed class Session(MediaSession handle, long id, string source)
     {

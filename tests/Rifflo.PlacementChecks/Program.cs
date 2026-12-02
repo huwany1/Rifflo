@@ -117,14 +117,40 @@ internal static class DesktopProbe
         try
         {
             var primary = DesktopWindow.FindPrimaryWorkArea();
+            WorkArea? other = null;
             var count = 0;
             if (!EnumDisplayMonitors(0, 0, (nint monitor, nint _, ref DesktopWindow.Rect bounds, nint _) =>
             {
                 if (DesktopWindow.GetWorkArea(monitor) is { } work)
+                {
+                    if (work != primary && work.MonitorId != primary?.MonitorId)
+                        other ??= work;
                     Console.WriteLine($"DESKTOP  Monitor {++count}, primary={work == primary}, bounds=[{bounds.Left}, {bounds.Top}, {bounds.Right}, {bounds.Bottom}], work=[{work.Left}, {work.Top}, {work.Right}, {work.Bottom}], dpi={work.Dpi}");
+                }
                 return true;
             }, 0))
                 throw new InvalidOperationException("Could not enumerate the current desktop monitor layout.");
+
+            if (primary is not { MonitorId: { } monitorId } area || DesktopWindow.FindVirtualDisplayBounds() is not { } desktop)
+                throw new InvalidOperationException("The desktop placement checks need an identified monitor.");
+
+            var oldPosition = new OverlayPosition(desktop.Left - 1, area.Top) { MonitorId = monitorId };
+            var moved = PlacementMath.Resolve(oldPosition, DesktopWindow.FindWorkArea(oldPosition), area, 250, 60);
+            if (moved.Recovered || moved.Position != new OverlayPosition(area.Left, area.Top) { MonitorId = monitorId })
+                throw new InvalidOperationException("A connected monitor whose old coordinates are now off-screen lost the saved position.");
+
+            var currentPosition = new OverlayPosition(area.Left, area.Top) { MonitorId = monitorId };
+            if (DesktopWindow.FindWorkArea(currentPosition) != area || DesktopWindow.FindWorkArea(oldPosition with { MonitorId = null }) is not null ||
+                DesktopWindow.FindWorkArea(currentPosition with { MonitorId = "disconnected-monitor" }) is not null)
+                throw new InvalidOperationException("A current, legacy, or disconnected monitor position resolved to the wrong work area.");
+            Console.WriteLine("PASS  Saved monitor identity survives old off-screen coordinates and still detects a disconnected monitor");
+
+            if (other is { MonitorId: { } otherMonitorId } secondArea)
+            {
+                if (DesktopWindow.FindWorkArea(currentPosition with { MonitorId = otherMonitorId }) != secondArea)
+                    throw new InvalidOperationException("The overlay chose the wrong monitor when its old coordinates were reused by another display.");
+                Console.WriteLine("PASS  The saved monitor wins over another monitor at its old coordinates");
+            }
         }
         finally
         {

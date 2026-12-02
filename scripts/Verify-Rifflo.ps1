@@ -403,6 +403,15 @@ function Read-OverlayPixels([string]$File, [int]$ScreenLeft) {
     } finally { $image.Dispose() }
 }
 
+function Get-VisibleSettingsControls([object]$Settings, [object]$Options, [string[]]$ControlIds) {
+    $viewport = $Options.Current.BoundingRectangle
+    foreach ($id in $ControlIds) {
+        $control = (Get-SettingControl $Settings $id).Current
+        $bounds = $control.BoundingRectangle
+        if (!$control.IsOffscreen -and !$bounds.IsEmpty -and $viewport.Contains($bounds)) { $id }
+    }
+}
+
 function Test-ScaledSettings([object]$Settings) {
     $monitors = @([RiffloVerificationNative]::Monitors())
     $monitor = $monitors | Sort-Object Primary | Select-Object -First 1
@@ -419,10 +428,14 @@ function Test-ScaledSettings([object]$Settings) {
     $window = Wait-Observation 'settings has a compact test viewport' { Find-RiffloWindow $script:rifflo 'Rifflo 设置' } {
         param($w) ($w.Bounds.Bottom - $w.Bounds.Top) * 96.0 / $w.Dpi -lt 490 -and $w.Bounds.Bottom -le $work.Bottom
     } 5
-    $scroll = (Get-SettingControl $Settings 'SettingsOptions').GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+    $options = Get-SettingControl $Settings 'SettingsOptions'
+    $scroll = $options.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
     $scroll.SetScrollPercent(-1, 0)
     $controls = @('Layout', 'TextWidth', 'ScrollMode')
-    $visible = @($controls | Where-Object { !(Get-SettingControl $Settings $_).Current.IsOffscreen })
+    (Get-SettingControl $Settings 'ScrollMode').SetFocus()
+    $layoutSection = Wait-Observation 'layout controls fit in the compact settings viewport after scrolling' {
+        [pscustomobject]@{ visible = @(Get-VisibleSettingsControls $Settings $options $controls) }
+    } { param($state) $state.visible.Count -eq $controls.Count } 5
     Set-SettingNumber $Settings 'TextWidth' 280
     Wait-Diagnostics 'text width from compact settings is applied' {
         param($s) $s.preview -and [math]::Abs($s.overlayLayout.caption.width - 280) -le 0.5
@@ -431,12 +444,13 @@ function Test-ScaledSettings([object]$Settings) {
     $b = $window.Bounds
     Save-ScreenCrop 'settings-scaled-top.png' $b.Left $b.Top ($b.Right - $b.Left) ($b.Bottom - $b.Top)
     $scroll.SetScrollPercent(-1, 100)
-    $lockVisible = !(Get-SettingControl $Settings 'PositionLocked').Current.IsOffscreen
-    $resetVisible = !(Get-SettingControl $Settings 'DefaultPosition').Current.IsOffscreen
+    $positionControls = @('PositionLocked', 'DefaultPosition')
+    $positionSection = Wait-Observation 'position controls fit in the compact settings viewport after scrolling' {
+        [pscustomobject]@{ visible = @(Get-VisibleSettingsControls $Settings $options $positionControls) }
+    } { param($state) $state.visible.Count -eq $positionControls.Count } 5
     Save-ScreenCrop 'settings-scaled-bottom.png' $b.Left $b.Top ($b.Right - $b.Left) ($b.Bottom - $b.Top)
-    Add-Assertion 'compact settings expose and apply the new controls on a scaled display' `
-        ($visible.Count -eq $controls.Count -and $lockVisible -and $resetVisible) `
-        @{ dpi = $window.Dpi; bounds = $b; topControls = $visible; lockVisible = $lockVisible; resetVisible = $resetVisible }
+    Add-Assertion 'compact settings expose and apply layout and position controls on a scaled display' $true `
+        @{ dpi = $window.Dpi; bounds = $b; layoutControls = $layoutSection.visible; positionControls = $positionSection.visible }
 }
 
 function Test-SettingsSaveRecovery([object]$Settings) {

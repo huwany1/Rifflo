@@ -97,7 +97,7 @@ public sealed class SettingsStore(string path)
     }
 }
 
-// Consume the whole value before converting so an incompatible new field cannot discard older settings.
+// Consume the whole value before converting so an incompatible field cannot discard the other settings.
 internal abstract class CompatibleSettingConverter<T>(T fallback) : JsonConverter<T>
 {
     public override T? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
@@ -111,15 +111,26 @@ internal abstract class CompatibleSettingConverter<T>(T fallback) : JsonConverte
         JsonSerializer.Serialize(writer, value, options);
 }
 
+internal sealed class ShowArtistSettingConverter() : CompatibleSettingConverter<bool>(AppSettings.Defaults.ShowArtist);
+internal sealed class FontSizeSettingConverter() : CompatibleSettingConverter<double>(AppSettings.Defaults.FontSize);
+internal sealed class TextColorSettingConverter() : CompatibleSettingConverter<string>(AppSettings.Defaults.TextColor);
+internal sealed class BarColorSettingConverter() : CompatibleSettingConverter<string>(AppSettings.Defaults.BarColor);
+internal sealed class OpacitySettingConverter() : CompatibleSettingConverter<double>(AppSettings.Defaults.Opacity);
+internal sealed class BarCountSettingConverter() : CompatibleSettingConverter<int>(AppSettings.Defaults.BarCount);
+internal sealed class SpectrumEnabledSettingConverter() : CompatibleSettingConverter<bool>(AppSettings.Defaults.SpectrumEnabled);
+internal sealed class SensitivitySettingConverter() : CompatibleSettingConverter<double>(AppSettings.Defaults.Sensitivity);
 internal sealed class LayoutSettingConverter() : CompatibleSettingConverter<OverlayLayout>(AppSettings.Defaults.Layout);
 internal sealed class TextWidthSettingConverter() : CompatibleSettingConverter<double>(AppSettings.Defaults.TextWidth);
 internal sealed class ScrollModeSettingConverter() : CompatibleSettingConverter<CaptionScrollMode>(AppSettings.Defaults.ScrollMode);
 internal sealed class MonitorIdSettingConverter() : CompatibleSettingConverter<string?>(null);
+internal sealed class PositionSettingConverter() : CompatibleSettingConverter<OverlayPosition?>(AppSettings.Defaults.Position);
 internal sealed class PositionLockedSettingConverter() : CompatibleSettingConverter<bool>(AppSettings.Defaults.PositionLocked);
+internal sealed class TopmostSettingConverter() : CompatibleSettingConverter<bool>(AppSettings.Defaults.Topmost);
 internal sealed class LiveCaptureEnabledSettingConverter() : CompatibleSettingConverter<bool>(AppSettings.Defaults.LiveCaptureEnabled);
 internal sealed class BroadcastCaptureEnabledSettingConverter() : CompatibleSettingConverter<bool>(AppSettings.Defaults.BroadcastCaptureEnabled);
 internal sealed class BroadcastBackgroundSettingConverter() : CompatibleSettingConverter<BroadcastBackground>(AppSettings.Defaults.BroadcastBackground);
 internal sealed class ObsBrowserSourceEnabledSettingConverter() : CompatibleSettingConverter<bool>(AppSettings.Defaults.ObsBrowserSourceEnabled);
+internal sealed class PreferredSourceSettingConverter() : CompatibleSettingConverter<string>(AppSettings.Defaults.PreferredSource);
 
 internal sealed class AnimationFrameRateSettingConverter : JsonConverter<int>
 {

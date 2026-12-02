@@ -569,10 +569,13 @@ internal static class AudioMonitorChecks
     public static async Task InactiveSessionClearsBufferedAudio()
     {
         var fixture = new Fixture();
-        await using var monitor = fixture.CreateMonitor(timing: Timing with { PacketGrace = 5000 });
+        await using var monitor = fixture.CreateMonitor(timing: Timing with { PacketGrace = 2500 });
         var playing = new TrackState("First", "Playing track", "", PlayState.Playing) { SessionId = 1 };
         var recorder = await Play(fixture, monitor, playing, Tone(115, SpectrumAnalyzer.Size + 1000));
         var originalGeneration = monitor.ReadDiagnostics()?.SampleGeneration;
+        var previousPacketTime = Stopwatch.GetTimestamp();
+        var queuedCallback = recorder.CaptureCallback()!;
+        var packets = monitor.PacketCount;
         var windows = monitor.FftCount;
 
         fixture.Match = _ => new(MatchState.Waiting, MatchBasis.ExactIdentity, MatchReason.NoActiveAudio);
@@ -589,6 +592,11 @@ internal static class AudioMonitorChecks
         Check(staleGeneration == 0 && levels.All(level => level == 0) && !monitor.Capturing,
             "Reapproving the connection cannot expose unread FFT frames or signal from before inactivity.");
 
+        queuedCallback(Tone(115, SpectrumAnalyzer.Size), false, false, previousPacketTime);
+        queuedCallback(Tone(115, SpectrumAnalyzer.Size), false, false, 0);
+        Check(monitor.PacketCount == packets && monitor.FftCount == windows,
+            "Packets recorded before inactivity or with an unknown start time cannot enter the new analyzer window.");
+
         recorder.Emit(Tone(4500, SpectrumAnalyzer.Size - 1));
         Check(monitor.FftCount == windows, "An incomplete fresh PCM window cannot include any pre-inactivity samples.");
         recorder.Emit(Tone(4500, 1));
@@ -596,6 +604,23 @@ internal static class AudioMonitorChecks
         Check(monitor.FftCount == windows + 1 && generation != 0 && generation != originalGeneration &&
             levels.Skip(AudioMonitor.BandCount / 2).Max() > levels.Take(AudioMonitor.BandCount / 2).Max() && fixture.Created == 1,
             "A fresh full window drives the same native recorder in a new sample generation.");
+
+        queuedCallback(Tone(4500, 1), false, false, 0);
+        Check(monitor.PacketCount == packets + 3, "After time is confirmed, an occasional timestamp error does not interrupt capture.");
+
+        fixture.Match = _ => new(MatchState.Waiting, MatchBasis.ExactIdentity, MatchReason.NoActiveAudio);
+        fixture.LastSource.Changed();
+        await WaitFor(() => monitor.ReadDiagnostics() is { State: nameof(MatchState.Waiting), Approved: false });
+        fixture.Match = _ => Matched(First);
+        fixture.LastSource.Changed();
+        await WaitFor(() => monitor.ReadDiagnostics() is { State: nameof(MatchState.Matched), Approved: true });
+        queuedCallback(Tone(115, SpectrumAnalyzer.Size), false, false, 0);
+        await WaitFor(() => monitor.CaptureStatus is { State: AudioCaptureState.Fallback, Reason: AudioCaptureReason.NoPackets });
+        await recorder.Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitFor(() => fixture.Created == 2 && monitor.CaptureStatus.Recording);
+        fixture.LastRecorder.CaptureCallback()!(Tone(4500, SpectrumAnalyzer.Size), false, false, 0);
+        await WaitFor(() => monitor.CaptureStatus.State == AudioCaptureState.Live);
+        Check(monitor.FftCount == windows + 2, "If every timestamp is unusable, reopening discards the old native queue and restores live audio.");
     }
 
     public static async Task SameSessionTransition()

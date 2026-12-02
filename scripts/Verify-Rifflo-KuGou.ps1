@@ -463,12 +463,12 @@ try {
             $script:rifflo.StartTime.ToUniversalTime() -ne ([DateTime]$trial.releaseStartedUtc).ToUniversalTime())) {
             $script:rifflo = $null
         }
-        if (!$script:rifflo -and $Phase -ne 'Finish') {
-            throw 'The Rifflo process from Start is no longer alive.'
-        }
-        $envRecorded = Read-JsonSnapshot (Join-Path $EvidenceDirectory 'environment.json')
-        if ((Get-FileHash -LiteralPath (Join-Path (Split-Path $trial.releasePath) 'Rifflo.dll')).Hash -ne $envRecorded.releaseDllSha256) {
-            throw 'The release DLL changed during the run.'
+        if ($Phase -ne 'Finish') {
+            if (!$script:rifflo) { throw 'The Rifflo process from Start is no longer alive.' }
+            $envRecorded = Read-JsonSnapshot (Join-Path $EvidenceDirectory 'environment.json')
+            if ((Get-FileHash -LiteralPath (Join-Path (Split-Path $trial.releasePath) 'Rifflo.dll')).Hash -ne $envRecorded.releaseDllSha256) {
+                throw 'The release DLL changed during the run.'
+            }
         }
     }
 

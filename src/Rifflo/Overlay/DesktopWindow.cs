@@ -154,7 +154,24 @@ internal static class DesktopWindow
     internal static WorkArea? FindWorkArea(OverlayPosition position)
     {
         var area = FindWorkArea(new Point(position.X, position.Y));
-        return area is { } found && found.MatchesMonitor(position) ? found : null;
+        if (area is { } found && found.MatchesMonitor(position))
+            return found;
+        if (position.MonitorId is null)
+            return null;
+
+        // Display settings can move a connected monitor away from its previous coordinates.
+        WorkArea? match = null;
+        EnumDisplayMonitors(0, 0, MatchMonitor, 0);
+        return match;
+
+        bool MatchMonitor(nint monitor, nint dc, ref Rect bounds, nint parameter)
+        {
+            if (GetWorkArea(monitor) is not { } candidate || !candidate.MatchesMonitor(position))
+                return true;
+
+            match = candidate;
+            return false;
+        }
     }
 
     internal static WorkArea? GetWorkArea(nint monitor)

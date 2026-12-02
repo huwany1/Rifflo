@@ -39,7 +39,7 @@ var tests = new (string Name, Action Check)[]
     ("A same-session transition gates samples, clears FFT history and preserves the recorder", () => AudioMonitorChecks.SameSessionTransition().GetAwaiter().GetResult()),
     ("Timeout, pause and changes in ownership or availability revoke a retained recorder", () => AudioMonitorChecks.TransitionRevocation().GetAwaiter().GetResult()),
     ("Missing or invalid settings recover and valid settings round-trip", CheckSettings),
-    ("Old settings upgrade and invalid new fields recover independently", CheckSettingsCompatibility),
+    ("Old settings upgrade and invalid fields recover independently", CheckSettingsCompatibility),
     ("Outputs default off and round-trip independently of live spectrum capture", CheckBroadcastCaptureSettings),
     ("OBS loopback page, frame backpressure, and same-address reconnect", () => ObsBrowserSourceChecks.VerifyAsync().GetAwaiter().GetResult())
 };
@@ -512,6 +512,36 @@ static void CheckSettingsCompatibility()
             File.WriteAllText(path, legacy + $", \"animationFrameRate\": {invalid}" + newFields);
             Require(store.Load() == updated, $"Invalid frame rate {invalid} preserves all unrelated settings and defaults to 30 FPS.");
         }
+
+        var invalidLegacyFields = new (string Property, string Original, string Invalid, AppSettings Expected)[]
+        {
+            ("showArtist", "false", "null", updated with { ShowArtist = true }),
+            ("fontSize", "26", "{}", updated with { FontSize = 20 }),
+            ("textColor", "\"#ABCDEF\"", "false", updated with { TextColor = AppSettings.Defaults.TextColor }),
+            ("barColor", "\"#123456\"", "[]", updated with { BarColor = AppSettings.Defaults.BarColor }),
+            ("opacity", "0.67", "{}", updated with { Opacity = AppSettings.Defaults.Opacity }),
+            ("barCount", "23", "2147483648", updated with { BarCount = 32 }),
+            ("spectrumEnabled", "false", "[]", updated with { SpectrumEnabled = true }),
+            ("sensitivity", "1.8", "true", updated with { Sensitivity = 1 }),
+            ("position", "{\"x\": -270, \"y\": 126}", "{\"x\": -270}", updated with { Position = null }),
+            ("position", "{\"x\": -270, \"y\": 126}", "{\"x\": false, \"y\": 126}", updated with { Position = null }),
+            ("position", "{\"x\": -270, \"y\": 126}", "[]", updated with { Position = null }),
+            ("topmost", "false", "\"false\"", updated with { Topmost = true }),
+            ("preferredSource", "\"Legacy.Player\"", "{}", updated with { PreferredSource = "" })
+        };
+        foreach (var (property, original, invalid, expected) in invalidLegacyFields)
+        {
+            var prefix = $"\"{property}\": ";
+            File.WriteAllText(path, legacy.Replace(prefix + original, prefix + invalid) + newFields);
+            Require(store.Load() == expected, $"Invalid {property} value {invalid} should repair only its own field.");
+        }
+
+        var repaired = updated with { BarCount = 32, Position = null };
+        File.WriteAllText(path, legacy.Replace("\"barCount\": 23", "\"barCount\": {}")
+            .Replace("{\"x\": -270, \"y\": 126}", "{\"x\": -270}") + newFields);
+        var recovered = store.Load();
+        Require(recovered == repaired && store.Save(recovered) && store.Load() == repaired,
+            "A recovered settings file can be saved and loaded with the valid fields intact.");
     }
     finally
     {

@@ -1004,6 +1004,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
         private long lastPacket = long.MinValue;
         private long discardBefore;
         private long resetWindow;
+        private bool samplesSuspended;
         private bool awaitFreshTimestamp;
         private bool firstPacket;
         private bool firstFft;
@@ -1057,12 +1058,15 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
             {
                 if (Volatile.Read(ref stopped) != 0 || browserOwner?.IsCurrent == false)
                     return false;
-                if (playingAt != 0)
+                if (playingAt != 0 || samplesSuspended)
                 {
-                    discardBefore = playingAt;
+                    // Confirm that the recorder has caught up after releasing the previous samples.
+                    discardBefore = playingAt != 0 ? playingAt : Stopwatch.GetTimestamp();
                     awaitFreshTimestamp = true;
-                    owner.EmitTrace("AudioResumeVerified", this);
+                    samplesSuspended = false;
                 }
+                if (playingAt != 0)
+                    owner.EmitTrace("AudioResumeVerified", this);
                 Volatile.Write(ref approvedEpoch, evidence);
                 return true;
             }
@@ -1077,6 +1081,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
 
                 Volatile.Write(ref approvedEpoch, -1);
                 Volatile.Write(ref sampleGeneration, Interlocked.Increment(ref owner.sampleGeneration));
+                samplesSuspended = true;
                 Envelope.Suspend(now);
                 Analyzer.Reset();
                 resetWindow = Analyzer.WindowSequence;
