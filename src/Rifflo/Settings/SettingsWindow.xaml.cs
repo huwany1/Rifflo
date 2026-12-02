@@ -1,8 +1,10 @@
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
+using Rifflo.Obs;
 using Rifflo.Overlay;
 using Forms = System.Windows.Forms;
 
@@ -18,6 +20,7 @@ internal partial class SettingsWindow : Window
     public SettingsWindow()
     {
         InitializeComponent();
+        ObsBrowserSourceUrl.Text = ObsBrowserSource.Url;
         var targetArea = DesktopWindow.GetCursorPos(out var cursor) ? DesktopWindow.FindWorkArea(cursor) : null;
         if ((targetArea ?? DesktopWindow.FindPrimaryWorkArea()) is { } workArea)
         {
@@ -54,6 +57,7 @@ internal partial class SettingsWindow : Window
         LiveCaptureEnabled.IsChecked = settings.LiveCaptureEnabled;
         BroadcastCaptureOption.IsChecked = settings.BroadcastCaptureEnabled;
         BroadcastBackgroundOption.SelectedValue = settings.BroadcastBackground;
+        ObsBrowserSourceOption.IsChecked = settings.ObsBrowserSourceEnabled;
         SensitivitySlider.Value = settings.Sensitivity;
         TopmostOption.IsChecked = settings.Topmost;
         SetColorButton(TextColorButton, settings.TextColor);
@@ -76,6 +80,12 @@ internal partial class SettingsWindow : Window
 
     public void SetStatus(string text) => PlaybackStatus.Text = text;
     public void SetSaveStatus(bool saved) => SaveStatus.Text = saved ? "" : "设置未保存";
+
+    public void SetObsBrowserSourceStatus(bool running, string? failure = null)
+    {
+        CopyObsBrowserSourceUrl.IsEnabled = running;
+        ObsBrowserSourceStatus.Text = running ? "运行中" : failure ?? "已关闭";
+    }
 
     public void CloseForExit()
     {
@@ -152,6 +162,25 @@ internal partial class SettingsWindow : Window
     {
         if (!_synchronizing)
             OptionsUpdated?.Invoke(_settings with { BroadcastCaptureEnabled = BroadcastCaptureOption.IsChecked == true });
+    }
+
+    private void ObsBrowserSourceChanged(object sender, RoutedEventArgs args)
+    {
+        if (!_synchronizing)
+            OptionsUpdated?.Invoke(_settings with { ObsBrowserSourceEnabled = ObsBrowserSourceOption.IsChecked == true });
+    }
+
+    private void CopyObsBrowserSourceUrl_Click(object sender, RoutedEventArgs args)
+    {
+        try
+        {
+            Clipboard.SetText(ObsBrowserSourceUrl.Text);
+            ObsBrowserSourceStatus.Text = "运行中，地址已复制";
+        }
+        catch (ExternalException)
+        {
+            ObsBrowserSourceStatus.Text = "运行中。剪贴板忙，请重试或手动复制地址。";
+        }
     }
 
     private void UpdateLabels(AppSettings settings)

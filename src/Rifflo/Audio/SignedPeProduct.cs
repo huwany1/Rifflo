@@ -14,7 +14,7 @@ internal static class SignedPeProduct
     private const int DirectoryEntrySize = 8;
     private const int VersionHeaderSize = 6;
 
-    public static bool HasKuGouProduct(SafeFileHandle file)
+    public static bool HasProduct(SafeFileHandle file, string product)
     {
         // Read the PID-bound, verified handle directly. FileVersionInfo may merge external
         // MUI resources and cannot establish that ProductName came from the signed image.
@@ -63,7 +63,7 @@ internal static class SignedPeProduct
                         return false;
 
                     var version = image.GetSectionData(rva).GetContent(0, size).AsSpan();
-                    if (!IsKuGouVersion(version))
+                    if (!IsProductVersion(version, product))
                         return false;
                     found = true;
                 }
@@ -110,7 +110,7 @@ internal static class SignedPeProduct
         return true;
     }
 
-    private static bool IsKuGouVersion(ReadOnlySpan<byte> data)
+    private static bool IsProductVersion(ReadOnlySpan<byte> data, string product)
     {
         if (!TryReadBlock(data, 0, data.Length, out var version) || version.Key != "VS_VERSION_INFO")
             return false;
@@ -139,7 +139,7 @@ internal static class SignedPeProduct
                         continue;
 
                     var name = Encoding.Unicode.GetString(data.Slice(attribute.Value, attribute.ValueLength)).TrimEnd('\0');
-                    if (!attribute.Text || !string.Equals(name, "KuGou", StringComparison.OrdinalIgnoreCase))
+                    if (!attribute.Text || !string.Equals(name, product, StringComparison.OrdinalIgnoreCase))
                         return false;
                     found = true;
                 }

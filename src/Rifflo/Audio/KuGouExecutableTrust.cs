@@ -5,7 +5,17 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Rifflo.Audio;
 
-internal sealed class KuGouExecutableTrust
+internal sealed class KuGouExecutableTrust : SignedExecutableTrust
+{
+    public KuGouExecutableTrust() : base("Guangzhou KuGou Computer Technology Co., Ltd.", "CN", "KuGou") { }
+}
+
+internal sealed class EdgeExecutableTrust : SignedExecutableTrust
+{
+    public EdgeExecutableTrust() : base("Microsoft Corporation", "US", "Microsoft Edge") { }
+}
+
+internal class SignedExecutableTrust(string publisher, string country, string product)
 {
     private const uint ProcessQueryAndSynchronize = 0x00100400;
     private const uint ProcessImageFileMapping = 44;
@@ -18,7 +28,6 @@ internal sealed class KuGouExecutableTrust
     private const uint WinTrustClose = 2;
     private const uint WinTrustCacheOnly = 0x1000;
     private const uint CertNameAttributeType = 3;
-    private const string Organization = "Guangzhou KuGou Computer Technology Co., Ltd.";
     private static readonly Guid GenericVerifyV2 = new("00AAC56B-CD44-11D0-8CC2-00C04FC295EE");
     private readonly Dictionary<string, CachedTrust> cache = new(StringComparer.OrdinalIgnoreCase);
 
@@ -64,7 +73,7 @@ internal sealed class KuGouExecutableTrust
         if (cacheable && cache.TryGetValue(path, out var existing) && stamp == existing.Stamp && now < existing.ExpiresAt)
             return existing.Trusted;
 
-        bool trusted = HasTrustedPublisher(path, file) && SignedPeProduct.HasKuGouProduct(file);
+        bool trusted = HasTrustedPublisher(path, file) && SignedPeProduct.HasProduct(file, product);
         if (cacheable)
         {
             if (cache.Count >= 64 && !cache.ContainsKey(path))
@@ -85,7 +94,7 @@ internal sealed class KuGouExecutableTrust
         return true;
     }
 
-    private static bool HasTrustedPublisher(string path, SafeFileHandle file)
+    private bool HasTrustedPublisher(string path, SafeFileHandle file)
     {
         nint pathPointer = Marshal.StringToCoTaskMemUni(path);
         nint infoPointer = 0;
@@ -119,8 +128,8 @@ internal sealed class KuGouExecutableTrust
 
             var certificate = Marshal.PtrToStructure<ProviderCertificate>(providerCert).Certificate;
             return certificate != 0 &&
-                string.Equals(ReadSubjectAttribute(certificate, "2.5.4.10"), Organization, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(ReadSubjectAttribute(certificate, "2.5.4.6"), "CN", StringComparison.OrdinalIgnoreCase);
+                string.Equals(ReadSubjectAttribute(certificate, "2.5.4.10"), publisher, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(ReadSubjectAttribute(certificate, "2.5.4.6"), country, StringComparison.OrdinalIgnoreCase);
         }
         finally
         {

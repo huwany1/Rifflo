@@ -762,7 +762,7 @@ function Test-DesktopAnimation {
     Invoke-Uia (Get-SettingControl $settings 'ResetDefaults')
     $reset = Wait-Diagnostics 'reset defaults applied to preview' { param($s) $s.animationFrameRate -eq 30 -and $s.preview }
     $savedDefault = Wait-Observation 'reset defaults persisted' { Read-JsonSnapshot $script:settingsPath } {
-        param($s) $s.animationFrameRate -eq 30 -and $s.barCount -eq 16 -and $s.textWidth -eq 260
+        param($s) $s.animationFrameRate -eq 30 -and $s.barCount -eq 32 -and $s.textWidth -eq 260
     }
     Start-Sleep -Seconds 2
     $resetTrace = Get-Diagnostics

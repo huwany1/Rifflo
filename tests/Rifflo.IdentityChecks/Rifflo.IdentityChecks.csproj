@@ -8,10 +8,12 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../src/Rifflo/Audio/AudioOwnershipEvidence.cs" Link="AudioOwnershipEvidence.cs" />
     <Compile Include="../../src/Rifflo/Audio/AudioSourceMatcher.cs" Link="AudioSourceMatcher.cs" />
     <Compile Include="../../src/Rifflo/Audio/ProcessSnapshot.cs" Link="ProcessSnapshot.cs" />
     <Compile Include="../../src/Rifflo/Audio/WindowsAppRegistration.cs" Link="WindowsAppRegistration.cs" />
     <Compile Include="../../src/Rifflo/Audio/KuGouExecutableTrust.cs" Link="KuGouExecutableTrust.cs" />
     <Compile Include="../../src/Rifflo/Audio/SignedPeProduct.cs" Link="SignedPeProduct.cs" />
+    <Compile Include="../../src/Rifflo/Media/BrowserMediaOwner.cs" Link="BrowserMediaOwner.cs" />
   </ItemGroup>
 </Project>

@@ -11,7 +11,10 @@ var tests = new (string Name, Action Check)[]
     ("Same-caption track changes use known album or track number", CheckCaptionTrackIdentity),
     ("Process-tree identity, same executable ambiguity, and PID reuse", CheckIdentity),
     ("Competing AUMIDs preserve media selection and include playing or unknown sessions", AudioOwnershipChecks.CompetitionFromMedia),
+    ("Private Edge session enumeration rejects blank or partial source reads", AudioOwnershipChecks.PrivateEdgeSourceRequiresCompleteRead),
     ("AUMIDs sharing a process or executable are gated; disjoint verified trees can capture", AudioOwnershipChecks.ProcessOwnership),
+    ("Generic Edge metadata never borrows audio from an unbound simultaneous instance", AudioOwnershipChecks.GenericEdgeCannotBorrowUnboundAudio),
+    ("A live Edge owner binds its quieter tree and rejects stale, muted and shared ownership", AudioOwnershipChecks.GenericEdgeFollowsVerifiedBrowserOwner),
     ("Shell-registered KuGou matches custom paths, upgrades, and restarted processes", CheckRegisteredKuGou),
     ("Signed KuGou fallback authenticates active processes and isolates playback", CheckSignedKuGou),
     ("Unverified process trees, conflicting identities, and multiple active instances fail closed", CheckInferredRejections),
@@ -20,6 +23,8 @@ var tests = new (string Name, Action Check)[]
     ("Timed live spectrum has equal attack and decay at 30/60 FPS and after a UI stall", CheckLiveFrameRate),
     ("Silent and very quiet packets establish live health, with same-source reuse", () => AudioMonitorChecks.PacketHealth().GetAwaiter().GetResult()),
     ("First and sustained packet loss fall back and recover on silent packets", () => AudioMonitorChecks.NoPacketsAndRecovery().GetAwaiter().GetResult()),
+    ("Opt-in audio ownership evidence preserves matcher decisions and bounds the snapshot", AudioOwnershipChecks.OwnershipEvidence),
+    ("Audio ownership diagnostics carry current request evidence and stay absent when off", () => AudioMonitorChecks.OwnershipDiagnostics().GetAwaiter().GetResult()),
     ("Explicit mute and output topology changes revoke and reconnect capture", () => AudioMonitorChecks.MutingAndTopology().GetAwaiter().GetResult()),
     ("Source ambiguity and explicit capture failures fall back and recover", () => AudioMonitorChecks.FailedMatchAndCapture().GetAwaiter().GetResult()),
     ("A blocked matcher times out without blocking a new source or leaking its result", () => AudioMonitorChecks.BlockedMatchAndReplacement().GetAwaiter().GetResult()),
@@ -27,11 +32,14 @@ var tests = new (string Name, Action Check)[]
     ("A timed-out activation releases its late recorder and retries with backoff", () => AudioMonitorChecks.BlockedActivation().GetAwaiter().GetResult()),
     ("Cancellation suppresses late activation, packets, FFTs, and retries", () => AudioMonitorChecks.CancellationAndLatePackets().GetAwaiter().GetResult()),
     ("A competing AUMID cancels old bands and its departure recovers the same source", () => AudioMonitorChecks.CompetitionChanges().GetAwaiter().GetResult()),
+    ("A changed Edge owner revokes samples even when all caption and public session fields stay the same", () => AudioMonitorChecks.BrowserOwnerChangesWithSameMedia().GetAwaiter().GetResult()),
+    ("Edge process replacement rejects late packets and FFT history, then reconnects with new audio", () => AudioMonitorChecks.BrowserPidReuseRecovery().GetAwaiter().GetResult()),
     ("A same-session transition gates samples, clears FFT history and preserves the recorder", () => AudioMonitorChecks.SameSessionTransition().GetAwaiter().GetResult()),
     ("Timeout, pause and changes in ownership or availability revoke a retained recorder", () => AudioMonitorChecks.TransitionRevocation().GetAwaiter().GetResult()),
     ("Missing or invalid settings recover and valid settings round-trip", CheckSettings),
     ("Old settings upgrade and invalid new fields recover independently", CheckSettingsCompatibility),
-    ("Broadcast capture defaults off and round-trips independently of live spectrum capture", CheckBroadcastCaptureSettings)
+    ("Outputs default off and round-trip independently of live spectrum capture", CheckBroadcastCaptureSettings),
+    ("OBS loopback page, frame backpressure, and same-address reconnect", () => ObsBrowserSourceChecks.VerifyAsync().GetAwaiter().GetResult())
 };
 
 int failed = 0;
@@ -412,7 +420,8 @@ static void CheckSettings()
     {
         var store = new SettingsStore(path);
         Require(store.Load() == AppSettings.Defaults, "A missing settings file uses defaults.");
-        Require(AppSettings.Defaults.BarCount == 16, "The default spectrum has 16 bands.");
+        Require(AppSettings.Defaults.BarCount == 32 && AppSettings.Defaults.BarColor == "#FFFFFF",
+            "The default spectrum has 32 white bars.");
         Require(AppSettings.Defaults.AnimationFrameRate == 30, "New and reset settings use 30 FPS.");
         File.WriteAllText(path, "{ broken json");
         Require(store.Load() == AppSettings.Defaults, "Malformed JSON uses defaults.");
@@ -517,8 +526,9 @@ static void CheckBroadcastCaptureSettings()
     {
         var store = new SettingsStore(path);
         var fresh = store.Load();
-        Require(!fresh.BroadcastCaptureEnabled && fresh.LiveCaptureEnabled && fresh.BroadcastBackground == BroadcastBackground.Transparent,
-            "A new profile starts with broadcast output off, transparent output, and live spectrum capture on.");
+        Require(!fresh.BroadcastCaptureEnabled && !fresh.ObsBrowserSourceEnabled
+                && fresh.LiveCaptureEnabled && fresh.BroadcastBackground == BroadcastBackground.Transparent,
+            "A new profile starts with both outputs off, transparent native output, and live spectrum capture on.");
 
         const string legacy = """
             {
@@ -550,16 +560,29 @@ static void CheckBroadcastCaptureSettings()
             Require(store.Load() == migrated, "An invalid broadcast background preserves broadcast and existing preferences.");
         }
 
+        const string nativeBackground = ", \"broadcastBackground\": 2";
+        var preObsVersion = previousVersion[..^1] + nativeBackground;
+        var preObsPreferences = migrated with { BroadcastBackground = BroadcastBackground.Magenta };
+        File.WriteAllText(path, preObsVersion + " }");
+        Require(store.Load() == preObsPreferences, "A profile without the OBS option keeps native capture and its selected color.");
+        foreach (var invalidObs in new[] { "1", "{}", "null" })
+        {
+            File.WriteAllText(path, preObsVersion + $", \"obsBrowserSourceEnabled\": {invalidObs} }}");
+            Require(store.Load() == preObsPreferences, "An invalid OBS option preserves native output and existing preferences.");
+        }
+
         foreach (var broadcastEnabled in new[] { true, false })
+        foreach (var obsEnabled in new[] { true, false })
         foreach (var liveEnabled in new[] { false, true })
         foreach (var background in Enum.GetValues<BroadcastBackground>())
         {
             var expected = savedPreferences with
             {
-                BroadcastCaptureEnabled = broadcastEnabled, LiveCaptureEnabled = liveEnabled, BroadcastBackground = background
+                BroadcastCaptureEnabled = broadcastEnabled, ObsBrowserSourceEnabled = obsEnabled,
+                LiveCaptureEnabled = liveEnabled, BroadcastBackground = background
             };
             Require(store.Save(expected) && new SettingsStore(path).Load() == expected,
-                $"Broadcast output {broadcastEnabled}, live spectrum {liveEnabled}, and background {background} survive reload independently.");
+                $"Broadcast {broadcastEnabled}, OBS {obsEnabled}, live spectrum {liveEnabled}, and background {background} survive reload independently.");
         }
     }
     finally

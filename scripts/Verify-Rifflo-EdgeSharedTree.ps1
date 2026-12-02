@@ -129,10 +129,10 @@ try {
     $selected = Wait-Observation 'low test metadata and app-window identity' {
         (Get-PlaybackSessions).sessions | Where-Object title -EQ 'Rifflo Edge 200 Hz' | Select-Object -First 1
     } { param($s) $s.status -eq 'Playing' } 15
-    @{ preferredSource = $selected.sourceAppUserModelId } | ConvertTo-Json | Set-Content -LiteralPath $script:settingsPath -Encoding utf8
+    @{ preferredSource = $selected.sourceAppUserModelId; barCount = 32 } | ConvertTo-Json | Set-Content -LiteralPath $script:settingsPath -Encoding utf8
     $script:rifflo = Start-Rifflo
     $baseline = Wait-Diagnostics 'real Rifflo low-tone source baseline' {
-        param($s) $s.processId -eq $script:rifflo.Id -and $s.source -eq $selected.sourceAppUserModelId -and $s.spectrumMode -eq 'Live' -and $s.bands[4] -gt 0.1
+        param($s) $s.processId -eq $script:rifflo.Id -and $s.source -eq $selected.sourceAppUserModelId -and $s.spectrumMode -eq 'Live' -and $s.bands[8] -gt 0.1
     } 15
     $raw = Join-Path $EvidenceDirectory 'browser-tree-raw.jsonl'
     $probeAssembly = Join-Path $probeBuild 'BrowserTreeAudioProbe.dll'
@@ -175,7 +175,7 @@ try {
     Read-Phase 'competitor-closed' $lowPage $null
     $restored = Wait-Diagnostics 'same low Edge source and process return to quiet-high-band live capture' {
         param($s) $s.processId -eq $script:rifflo.Id -and $s.source -eq $selected.sourceAppUserModelId -and
-            $s.spectrumMode -eq 'Live' -and $s.captureRunning -and $s.bands[4] -gt 0.1 -and $s.bands[13] -lt 0.03
+            $s.spectrumMode -eq 'Live' -and $s.captureRunning -and $s.bands[8] -gt 0.1 -and $s.bands[27] -lt 0.03
     } 15
     Save-Evidence 'restored.json' $restored
 
@@ -197,7 +197,7 @@ try {
             riffloReason = @($phase.Group.rifflo.spectrumReason | Sort-Object -Unique)
             riffloCaptureRunning = @($phase.Group.rifflo.captureRunning | Sort-Object -Unique)
             selectedLowLiveSamples = $liveLow.Count
-            selectedLowLiveHighPeak = if ($liveLow.Count) { ($liveLow | ForEach-Object { $_.rifflo.bands[13] } | Measure-Object -Maximum).Maximum } else { $null }
+            selectedLowLiveHighPeak = if ($liveLow.Count) { ($liveLow | ForEach-Object { $_.rifflo.bands[27] } | Measure-Object -Maximum).Maximum } else { $null }
         }
     })
     Save-Evidence 'summary.json' $summary
@@ -224,13 +224,13 @@ try {
         }
         $foreignWhileLive = @($transitionSamples | Where-Object {
             $_.phase -in 'both-playing', 'both-playing-again' -and $_.rifflo.source -eq $selected.sourceAppUserModelId -and
-            $_.rifflo.spectrumMode -eq 'Live' -and $_.rifflo.bands[13] -gt 0.15
+            $_.rifflo.spectrumMode -eq 'Live' -and $_.rifflo.bands[27] -gt 0.15
         })
         Add-Assertion 'no sampled transition labels the competing 6000 Hz peak as selected live audio' ($foreignWhileLive.Count -eq 0) $foreignWhileLive
         Add-Assertion 'closing the competing tab resumes the same app window live without restarting Rifflo' (
             $restored.processId -eq $baseline.processId -and $restored.source -eq $baseline.source -and $restored.title -eq $baseline.title -and
             @($restored.competingAudioSources).Count -eq 0
-        ) @{ source = $restored.source; processId = $restored.processId; low = $restored.bands[4]; high = $restored.bands[13] }
+        ) @{ source = $restored.source; processId = $restored.processId; low = $restored.bands[8]; high = $restored.bands[27] }
     }
     if (@($script:assertions | Where-Object { !$_.passed }).Count) { throw 'Edge shared-tree isolation failed.' }
 } catch {

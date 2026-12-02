@@ -9,6 +9,7 @@ internal static class ProcessSnapshot
     private const uint QueryLimited = 0x1000;
     private const uint Synchronize = 0x00100000;
     private const uint WaitTimeout = 258;
+    private const int NoMoreFiles = 18;
     private const int InsufficientBuffer = 122;
     private static readonly Guid PropertyStoreId = new("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
     private static readonly PropertyKey AppIdKey = new(new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), 5);
@@ -23,11 +24,14 @@ internal static class ProcessSnapshot
 
         var entries = new Dictionary<uint, ProcessEntry>();
         var entry = new ProcessEntry { Size = (uint)Marshal.SizeOf<ProcessEntry>() };
-        if (Process32First(snapshot, ref entry))
-        {
-            do { entries[entry.ProcessId] = entry; }
-            while (Process32Next(snapshot, ref entry));
-        }
+        if (!Process32First(snapshot, ref entry))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+
+        do { entries[entry.ProcessId] = entry; }
+        while (Process32Next(snapshot, ref entry));
+        var enumerationError = Marshal.GetLastWin32Error();
+        if (enumerationError != NoMoreFiles)
+            throw new System.ComponentModel.Win32Exception(enumerationError);
 
         var windows = ReadWindowAppIds();
         var result = new Dictionary<uint, ProcessIdentity>();
@@ -35,6 +39,7 @@ internal static class ProcessSnapshot
         var relevantSources = new HashSet<string>(competitors ?? [], StringComparer.OrdinalIgnoreCase) { source };
         var executables = relevantSources.Select(AudioSourceMatcher.ExecutableName).OfType<string>()
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        bool includeEdgeInstances = relevantSources.Any(AudioSourceMatcher.IsGenericEdgeSource);
 
         foreach (var session in audio)
             AddAncestry(session.ProcessId);
@@ -43,11 +48,15 @@ internal static class ProcessSnapshot
             if (ids.Overlaps(relevantSources))
                 AddAncestry(id);
         }
-        if (executables.Count != 0)
+        if (executables.Count != 0 || includeEdgeInstances)
         {
+            var haveSession = ProcessIdToSessionId((uint)Environment.ProcessId, out var currentSession);
             foreach (var process in entries.Values)
             {
-                if (executables.Contains(process.Executable))
+                if (executables.Contains(process.Executable) ||
+                    (includeEdgeInstances && string.Equals(process.Executable, AudioSourceMatcher.EdgeExecutable,
+                        StringComparison.OrdinalIgnoreCase) &&
+                    (!haveSession || !ProcessIdToSessionId(process.ProcessId, out var session) || session == currentSession)))
                     AddAncestry(process.ProcessId);
             }
         }
@@ -92,6 +101,24 @@ internal static class ProcessSnapshot
 
         handle.Dispose();
         return new SafeProcessHandle();
+    }
+
+    internal static ProcessIdentity? ReadBrowserOwner(uint pid, nint window)
+    {
+        if (pid == 0 || window == 0 || !ProcessIdToSessionId(pid, out var session) ||
+            !ProcessIdToSessionId((uint)Environment.ProcessId, out var currentSession) || session != currentSession)
+            return null;
+
+        using var handle = OpenProcess(QueryLimited | Synchronize, false, pid);
+        if (handle.IsInvalid || !GetProcessTimes(handle, out var created, out _, out _, out _) || created <= 0)
+            return null;
+
+        var image = ReadImagePath(handle);
+        if (!string.Equals(System.IO.Path.GetFileName(image), AudioSourceMatcher.EdgeExecutable, StringComparison.OrdinalIgnoreCase) ||
+            GetWindowThreadProcessId(window, out var windowProcess) == 0 || windowProcess != pid || !IsCurrent(handle, created))
+            return null;
+
+        return new(pid, 0, created, image, "", "", []);
     }
 
     public static bool IsCurrent(SafeProcessHandle handle, long created) => !handle.IsInvalid && !handle.IsClosed &&
@@ -209,6 +236,9 @@ internal static class ProcessSnapshot
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern SafeProcessHandle OpenProcess(uint access, bool inheritHandle, uint processId);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);
 
     [DllImport("kernel32.dll")]
     private static extern uint WaitForSingleObject(SafeProcessHandle handle, uint milliseconds);

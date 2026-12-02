@@ -18,6 +18,8 @@
     <Using Remove="System.Drawing" />
     <Using Remove="System.Windows.Forms" />
     <Resource Include="Assets\Rifflo.ico" />
+    <EmbeddedResource Include="Obs\BrowserSource.html" LogicalName="Rifflo.Obs.BrowserSource.html" />
+    <EmbeddedResource Include="Obs\OfflineWorker.js" LogicalName="Rifflo.Obs.OfflineWorker.js" />
     <PackageReference Include="NAudio.Core" Version="[3.3.0]" />
     <PackageReference Include="NAudio.Wasapi" Version="[3.3.0]" />
   </ItemGroup>

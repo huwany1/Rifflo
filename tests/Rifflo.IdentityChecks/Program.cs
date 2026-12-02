@@ -66,7 +66,7 @@ Directory.CreateDirectory(probeDirectory);
 try
 {
     // File-only probes exercise the same signature cache. The copies are never executed.
-    var checkFile = typeof(KuGouExecutableTrust).GetMethod("CheckFile", BindingFlags.NonPublic | BindingFlags.Instance)!;
+    var checkFile = typeof(SignedExecutableTrust).GetMethod("CheckFile", BindingFlags.NonPublic | BindingFlags.Instance)!;
     File.Copy(official, originalName);
     Require(Check(originalName) && Check(originalName), "A valid executable in a custom path should be trusted and cached.");
     Console.WriteLine("Custom path with Unicode and spaces passed, including a cached check.");

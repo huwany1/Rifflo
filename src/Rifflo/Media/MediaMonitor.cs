@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Threading.Channels;
+using Rifflo.Audio;
 using Windows.Foundation;
 using Windows.Media.Control;
 using MediaSession = Windows.Media.Control.GlobalSystemMediaTransportControlsSession;
@@ -10,6 +11,9 @@ namespace Rifflo.Media;
 
 public sealed class MediaMonitor : IDisposable, IAsyncDisposable
 {
+    private const int BrowserProbeInterval = 750;
+    private static readonly long BrowserProbeLifetime = Stopwatch.Frequency * 2;
+
     // Projected WinRT events can arrive on different threads. Only the reader mutates session state.
     private readonly Channel<Action> updates = Channel.CreateUnbounded<Action>(new UnboundedChannelOptions
     {
@@ -23,6 +27,17 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     private SessionManager? manager;
     private Task? worker;
     private Timer? transitionTimer;
+    private Timer? browserProbeTimer;
+    private WindowsNowPlayingEdge? browserProbe;
+    private Session? browserSession;
+    private MediaSession? browserHandle;
+    private BrowserMediaOwner? browserOwner;
+    private EdgeNowPlaying? browserPlayback;
+    private long browserProbeVersion;
+    private long nextBrowserProbeAt;
+    private bool browserProbePending;
+    private int ordinaryEdgeSessionCount;
+    private string? browserOwnerProbeStatus;
     private long nextId;
     private long? currentId;
     private long? selectedId;
@@ -89,6 +104,8 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         finally
         {
             transitionTimer?.Dispose();
+            browserProbeTimer?.Dispose();
+            InvalidateBrowserOwner();
             if (manager is not null)
             {
                 IgnoreWinRtFailure(() => manager.SessionsChanged -= SessionsChanged);
@@ -114,8 +131,11 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
 
     private void RefreshSessions(long observedAt)
     {
-        var available = manager!.GetSessions().ToHashSet()
+        var all = manager!.GetSessions().ToHashSet()
             .Select(handle => (Handle: handle, Source: sessions.TryGetValue(handle, out var existing) ? existing.Source : ReadSource(handle)))
+            .ToArray();
+        ordinaryEdgeSessionCount = all.Count(session => AudioSourceMatcher.IsGenericEdgeSource(session.Source));
+        var available = all
             .Where(session => TestSourcePrefix is not { Length: > 0 } prefix || session.Source.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
             .ToDictionary(session => session.Handle, session => session.Source);
         var previous = sessions.Values.Select(session => session.Candidate).ToArray();
@@ -197,14 +217,21 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         PublishSelection(observedAt);
     });
 
-    private void MediaPropertiesChanged(MediaSession sender, MediaPropertiesChangedEventArgs args) => Post(() =>
+    private void MediaPropertiesChanged(MediaSession sender, MediaPropertiesChangedEventArgs args) => PostTimed(observedAt =>
     {
         if (sessions.TryGetValue(sender, out var session))
+        {
             ReadMetadata(session);
+            if (ReferenceEquals(session, browserSession))
+                PublishSelection(observedAt);
+        }
     });
 
     private void ReadMetadata(Session session, bool retainingMetadata = false)
     {
+        if (ReferenceEquals(session, browserSession))
+            InvalidateBrowserOwner();
+
         var generation = session.Generation.Begin();
         CancelMetadata(session);
         try
@@ -274,15 +301,20 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         selectedId = selected?.Id;
 
         var next = TrackState.Empty;
-        if (selected is { } candidate)
+        var session = selected is { } currentSelection ? sessions.Values.First(entry => entry.Id == currentSelection.Id) : null;
+        UpdateBrowserOwner(session);
+        if (selected is { } candidate && session is not null)
         {
-            var session = sessions.Values.First(entry => entry.Id == candidate.Id);
-            next = new TrackState(session.Source, session.Title, session.Artist, session.State)
+            var owned = browserOwner?.IsCurrent == true ? browserPlayback : null;
+            next = new TrackState(session.Source, owned?.Title ?? session.Title, owned?.Artist ?? session.Artist, session.State)
             {
                 SessionId = session.Id,
-                AudioEligible = MediaSelection.CanIdentifyAudio(candidate with { State = PlayState.Playing }, candidates),
+                AudioEligible = MediaSelection.CanIdentifyAudio(candidate with { State = PlayState.Playing }, candidates) &&
+                    (!AudioSourceMatcher.IsGenericEdgeSource(session.Source) || ordinaryEdgeSessionCount == 1),
                 AudioCompetition = MediaSelection.FindAudioCompetition(candidate, candidates),
-                CaptionRevision = session.CaptionIdentity.Revision
+                CaptionRevision = session.CaptionIdentity.Revision,
+                BrowserOwner = owned is not null ? browserOwner : null,
+                BrowserOwnerProbeStatus = browserOwnerProbeStatus
             };
         }
 
@@ -293,6 +325,158 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         else if (previous.IsTransition && !next.IsTransition)
             StopTransitionTimer();
         Publish(next);
+    }
+
+    private void UpdateBrowserOwner(Session? session)
+    {
+        var unavailable = session is null || !AudioSourceMatcher.IsGenericEdgeSource(session.Source) ? null
+            : ordinaryEdgeSessionCount != 1 ? "MultiplePublicEdgeSessions"
+            : session.Id != currentId ? "PublicEdgeSessionNotCurrent"
+            : session.State != PlayState.Playing || session.Pending is not null || session.Title.Length == 0
+                ? "PublicEdgeMetadataNotCurrent"
+            : !WindowsNowPlayingEdge.IsAvailable ? "UnsupportedNowPlayingVersion"
+            : null;
+        if (session is null || !AudioSourceMatcher.IsGenericEdgeSource(session.Source) || unavailable is not null)
+        {
+            browserOwnerProbeStatus = unavailable;
+            browserProbeTimer?.Dispose();
+            browserProbeTimer = null;
+            if (browserSession is not null)
+            {
+                InvalidateBrowserOwner();
+                browserSession = null;
+                browserHandle = null;
+            }
+            return;
+        }
+
+        if (!ReferenceEquals(browserSession, session) || !Equals(browserHandle, session.Handle))
+        {
+            InvalidateBrowserOwner();
+            browserSession = session;
+            browserHandle = session.Handle;
+        }
+
+        browserProbeTimer ??= new Timer(_ => PostTimed(PublishSelection), null, BrowserProbeInterval, BrowserProbeInterval);
+        if (browserOwner is { IsCurrent: false })
+        {
+            InvalidateBrowserOwner();
+            browserOwnerProbeStatus = "NowPlayingEvidenceExpired";
+        }
+        if (browserProbePending || Environment.TickCount64 < nextBrowserProbeAt)
+            return;
+
+        nextBrowserProbeAt = Environment.TickCount64 + BrowserProbeInterval;
+        if (!PublicBrowserSelectionIsCurrent(session, session.Handle))
+        {
+            InvalidateBrowserOwner();
+            browserOwnerProbeStatus = "PublicEdgeSelectionChanged";
+            return;
+        }
+
+        browserProbePending = true;
+        browserOwnerProbeStatus ??= "NowPlayingProbePending";
+        browserProbe ??= new WindowsNowPlayingEdge();
+        _ = ProbeBrowserOwnerAsync(browserProbe, session, session.Handle, browserProbeVersion, Stopwatch.GetTimestamp());
+    }
+
+    private async Task ProbeBrowserOwnerAsync(WindowsNowPlayingEdge probe, Session session, MediaSession handle,
+        long version, long startedAt)
+    {
+        EdgeNowPlaying? result = null;
+        string? failure = null;
+        try { result = await Task.Run(() => probe.Read(session.Source), lifetime.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) { }
+        catch (Exception error)
+        {
+            Debug.WriteLine(error);
+            failure = "NowPlayingProbeFailed";
+        }
+
+        PostTimed(observedAt =>
+        {
+            browserProbePending = false;
+            if (browserProbeVersion != version || !ReferenceEquals(browserSession, session) ||
+                !Equals(browserHandle, handle))
+            {
+                PublishSelection(observedAt);
+                return;
+            }
+
+            long expiresAt = startedAt + BrowserProbeLifetime;
+            failure ??= result is null ? probe.LastProbeStatus
+                : Stopwatch.GetTimestamp() >= expiresAt ? "NowPlayingEvidenceExpired"
+                : !PublicBrowserSelectionIsCurrent(session, handle) ? "PublicEdgeSelectionChanged"
+                : result.Title != session.Title || result.Artist != session.Artist ? "PublicEdgeMetadataDiffers"
+                : null;
+            if (failure is not null || result is not { } playback)
+            {
+                InvalidateBrowserOwner();
+                browserOwnerProbeStatus = failure;
+                nextBrowserProbeAt = Environment.TickCount64 + BrowserProbeInterval;
+            }
+            else
+            {
+                // The caption and process come from this one native media row.
+                // Agreement with the public caption only checks consistency.
+                if (browserOwner is not { IsCurrent: true } owner || owner.ProcessId != playback.ProcessId ||
+                    owner.CreatedAt != playback.CreatedAt || owner.WindowHandle != playback.WindowHandle ||
+                    !string.Equals(owner.ImagePath, playback.ImagePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    InvalidateBrowserOwner();
+                    browserOwner = new(playback.ProcessId, playback.CreatedAt, playback.WindowHandle, playback.ImagePath);
+                    nextBrowserProbeAt = Environment.TickCount64 + BrowserProbeInterval;
+                }
+
+                browserOwner.Renew(expiresAt);
+                browserPlayback = playback;
+                browserOwnerProbeStatus = probe.LastProbeStatus;
+            }
+            PublishSelection(observedAt);
+        });
+    }
+
+    private bool PublicBrowserSelectionIsCurrent(Session session, MediaSession handle)
+    {
+        if (manager is null || !Equals(session.Handle, handle) ||
+            selectedId != session.Id || currentId != session.Id || session.Pending is not null ||
+            session.State != PlayState.Playing)
+            return false;
+
+        try
+        {
+            // Use the complete system list, including paused sessions and
+            // sessions outside any verification filter.
+            int matching = 0;
+            foreach (var available in manager.GetSessions().Distinct())
+            {
+                var source = ReadSource(available);
+                if (source.Length == 0)
+                    return false;
+                if (!MediaSelection.SourceEquals(source, session.Source))
+                    continue;
+                if (!Equals(available, handle) || ++matching > 1)
+                    return false;
+            }
+
+            return matching == 1 && ReadPlayback(handle) == PlayState.Playing &&
+                manager.GetCurrentSession() is { } current &&
+                MediaSelection.SourceEquals(ReadSource(current), session.Source);
+        }
+        catch (Exception error)
+        {
+            Debug.WriteLine(error);
+            return false;
+        }
+    }
+
+    private void InvalidateBrowserOwner()
+    {
+        browserProbeVersion++;
+        browserOwner?.Revoke();
+        browserOwner = null;
+        browserPlayback = null;
+        nextBrowserProbeAt = 0;
     }
 
     private void ScheduleTransition(long generation)

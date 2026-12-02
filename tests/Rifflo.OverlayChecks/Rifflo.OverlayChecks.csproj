@@ -13,6 +13,10 @@
     <Compile Include="../../src/Rifflo/Media/AudioCompetition.cs" Link="AudioCompetition.cs" />
     <Compile Include="../../src/Rifflo/Media/PlaybackTransition.cs" Link="PlaybackTransition.cs" />
     <Compile Include="../../src/Rifflo/Media/TrackState.cs" Link="TrackState.cs" />
+    <Compile Include="../../src/Rifflo/Media/BrowserMediaOwner.cs" Link="BrowserMediaOwner.cs" />
+    <Compile Include="../../src/Rifflo/Obs/*.cs" Link="Obs/%(Filename)%(Extension)" />
+    <EmbeddedResource Include="../../src/Rifflo/Obs/BrowserSource.html" LogicalName="Rifflo.Obs.BrowserSource.html" />
+    <EmbeddedResource Include="../../src/Rifflo/Obs/OfflineWorker.js" LogicalName="Rifflo.Obs.OfflineWorker.js" />
     <Compile Include="../../src/Rifflo/Overlay/BroadcastChromaMatte.cs" Link="BroadcastChromaMatte.cs" />
     <Compile Include="../../src/Rifflo/Overlay/BroadcastNativeWindow.cs" Link="BroadcastNativeWindow.cs" />
     <Compile Include="../../src/Rifflo/Overlay/BroadcastWindow.cs" Link="BroadcastWindow.cs" />

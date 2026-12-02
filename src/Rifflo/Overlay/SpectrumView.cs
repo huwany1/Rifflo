@@ -1,19 +1,19 @@
 using System.Windows;
 using System.Windows.Media;
+using Rifflo.Settings;
 
 namespace Rifflo.Overlay;
 
 internal sealed class SpectrumView : FrameworkElement
 {
-    private const double HeightDip = 27;
-    private static readonly Pen DarkOutline = CreateOutline(Brushes.Black);
-    private static readonly Pen LightOutline = CreateOutline(Brushes.White);
+    private const double BarWidth = 6;
+    private const double Gap = 2;
+    private const double HeightDip = 28;
     private readonly DrawingGroup _bars = new();
     private readonly FrameTrace? _trace;
-    private float[] _levels = new float[16];
-    private double[] _renderedBarHeights = new double[16];
-    private Brush _brush = Brushes.LightBlue;
-    private Pen _outline = DarkOutline;
+    private float[] _levels = new float[AppSettings.Defaults.BarCount];
+    private double[] _renderedBarHeights = new double[AppSettings.Defaults.BarCount];
+    private Brush _brush = Brushes.White;
     private double _renderedWidth;
     private double _renderedHeight;
     private bool _geometryDirty = true;
@@ -44,9 +44,6 @@ internal sealed class SpectrumView : FrameworkElement
             InvalidateMeasure();
         }
         _brush = brush;
-        var color = ((SolidColorBrush)brush).Color;
-        var luminance = color.R * 0.2126 + color.G * 0.7152 + color.B * 0.0722;
-        _outline = luminance >= 130 ? DarkOutline : LightOutline;
         _appearanceDirty = true;
         UpdateBars();
     }
@@ -65,8 +62,10 @@ internal sealed class SpectrumView : FrameworkElement
         UpdateBars();
     }
 
+    private double NaturalWidth => _levels.Length * (BarWidth + Gap) - Gap;
+
     protected override Size MeasureOverride(Size availableSize) =>
-        new(Math.Min(availableSize.Width, _levels.Length * 8 - 3), HeightDip);
+        new(Math.Min(availableSize.Width, NaturalWidth), HeightDip);
 
     protected override void OnRender(DrawingContext drawing)
     {
@@ -84,17 +83,15 @@ internal sealed class SpectrumView : FrameworkElement
             (!resized && !_geometryDirty && !_appearanceDirty))
             return;
 
-        var gap = Math.Min(3, viewWidth / (2 * _levels.Length));
-        var stride = (viewWidth + gap) / _levels.Length;
-        var width = stride - gap;
-        var outline = width > _outline.Thickness ? _outline : null;
-        var inset = (outline?.Thickness ?? 0) / 2;
-        var minimum = Math.Min(2, viewHeight);
+        var scale = viewWidth / NaturalWidth;
+        var stride = (BarWidth + Gap) * scale;
+        var width = BarWidth * scale;
+        var minimum = Math.Min(width, viewHeight);
         if (_bars.Children.Count != _levels.Length)
         {
             _bars.Children.Clear();
             for (var i = 0; i < _levels.Length; i++)
-                _bars.Children.Add(new GeometryDrawing(_brush, outline, new RectangleGeometry(Rect.Empty, 1.6, 1.6)));
+                _bars.Children.Add(new GeometryDrawing(_brush, null, new RectangleGeometry()));
         }
 
         var heightsChanged = false;
@@ -108,16 +105,12 @@ internal sealed class SpectrumView : FrameworkElement
             meanHeight += height;
 
             var bar = (GeometryDrawing)_bars.Children[i];
-            if (_appearanceDirty || resized)
-            {
+            if (_appearanceDirty)
                 bar.Brush = _brush;
-                bar.Pen = outline;
-            }
-            if (heightChanged || resized || _appearanceDirty)
+            if (heightChanged || resized)
             {
                 var geometry = (RectangleGeometry)bar.Geometry;
-                geometry.Rect = new Rect(i * stride + inset, viewHeight - height + inset,
-                    width - 2 * inset, Math.Max(0, height - 2 * inset));
+                geometry.Rect = new Rect(i * stride, viewHeight - height, width, height);
             }
         }
 
@@ -130,12 +123,5 @@ internal sealed class SpectrumView : FrameworkElement
 
         ChangedCount++;
         _trace?.Record(meanHeight / _levels.Length);
-    }
-
-    private static Pen CreateOutline(Brush brush)
-    {
-        var pen = new Pen(brush, 1);
-        pen.Freeze();
-        return pen;
     }
 }

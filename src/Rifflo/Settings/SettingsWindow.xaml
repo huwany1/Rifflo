@@ -74,6 +74,25 @@
             <StackPanel>
                 <Border Style="{StaticResource Section}">
                     <StackPanel>
+                        <CheckBox x:Name="ObsBrowserSourceOption" AutomationProperties.AutomationId="ObsBrowserSourceEnabled"
+                                  Content="启用 OBS 浏览器源" Checked="ObsBrowserSourceChanged" Unchecked="ObsBrowserSourceChanged" />
+                        <TextBlock Text="在 OBS 添加「浏览器」来源并粘贴地址。宽度设为 640，高度设为 128，帧率与 Rifflo 的 30 或 60 FPS 一致。"
+                                   Foreground="#486080" TextWrapping="Wrap" />
+                        <DockPanel Margin="0,8,0,0">
+                            <Button x:Name="CopyObsBrowserSourceUrl" AutomationProperties.AutomationId="CopyObsBrowserSourceUrl"
+                                    DockPanel.Dock="Right" Content="复制地址" Click="CopyObsBrowserSourceUrl_Click" Margin="8,0,0,0"
+                                    IsEnabled="False" />
+                            <TextBox x:Name="ObsBrowserSourceUrl" AutomationProperties.Name="OBS 浏览器源地址"
+                                     AutomationProperties.AutomationId="ObsBrowserSourceUrl"
+                                     IsReadOnly="True" VerticalContentAlignment="Center" Padding="6,0" />
+                        </DockPanel>
+                        <TextBlock x:Name="ObsBrowserSourceStatus" AutomationProperties.AutomationId="ObsBrowserSourceStatus"
+                                   AutomationProperties.LiveSetting="Polite" Text="已关闭" Margin="0,6,0,0"
+                                   Foreground="#486080" TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource Section}">
+                    <StackPanel>
                         <CheckBox x:Name="BroadcastCaptureOption" AutomationProperties.AutomationId="BroadcastCaptureEnabled"
                                   Content="启用直播输出" Checked="BroadcastCaptureChanged" Unchecked="BroadcastCaptureChanged" />
                         <TextBlock Text="开启后，在抖音直播伴侣的“窗口捕获”中选择“Rifflo 直播输出”。若捕获画面无法保留透明，可选纯色底并在素材中添加色度键。"

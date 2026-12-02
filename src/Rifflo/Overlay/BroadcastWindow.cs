@@ -25,9 +25,10 @@ internal sealed class BroadcastWindow : IDisposable
     private BroadcastNativeWindow? _window;
     private BroadcastChromaMatte? _chromaMatte;
     private int[]? _keyPixels;
+    private byte[]? _browserPixels;
+    private Action<ReadOnlySpan<byte>>? _browserFrameConsumer;
     private DispatcherOperation? _render;
     private AppSettings? _appearance;
-    private bool _shown;
     private bool _disposed;
 
     public BroadcastWindow(OverlayFrameClock frames)
@@ -63,8 +64,6 @@ internal sealed class BroadcastWindow : IDisposable
             };
             _chromaMatte = keyColor is { } key ? new BroadcastChromaMatte(key, settings.Opacity) : null;
         }
-        // Keyed output needs geometric coverage before applying the user's global opacity.
-        _surface.Opacity = _chromaMatte is null ? settings.Opacity : 1;
         // Reserve the configured caption viewport and a full line for all playback states.
         _surface.Caption.Height = Math.Ceiling(settings.FontSize * 1.75);
         _surface.Spectrum.Visibility = settings.SpectrumEnabled ? Visibility.Visible : Visibility.Collapsed;
@@ -100,22 +99,42 @@ internal sealed class BroadcastWindow : IDisposable
     public void SetShown(bool shown)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_shown == shown)
+        if ((_window is not null) == shown)
             return;
 
+        var wasActive = IsActive;
         if (shown)
         {
-            _window ??= new BroadcastNativeWindow();
+            _window = new BroadcastNativeWindow();
+            UpdateCaptionActivity(wasActive);
+            _render?.Abort();
             Render();
             _window.Show();
         }
         else
         {
-            _window?.Hide();
+            _window!.Dispose();
+            _window = null;
+            _keyPixels = null;
+            UpdateCaptionActivity(wasActive);
+        }
+    }
+
+    public void SetBrowserFrameConsumer(Action<ReadOnlySpan<byte>>? consumer)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_browserFrameConsumer != consumer)
+        {
+            var wasActive = IsActive;
+            _browserFrameConsumer = consumer;
+            UpdateCaptionActivity(wasActive);
+            if (consumer is null)
+                _browserPixels = null;
         }
 
-        _shown = shown;
-        _surface.Caption.SetDetachedActive(shown);
+        // A disconnect followed by a quick reconnect may reach the dispatcher as one demand update.
+        if (consumer is not null)
+            QueueRender();
     }
 
     public void Dispose()
@@ -123,46 +142,77 @@ internal sealed class BroadcastWindow : IDisposable
         if (_disposed)
             return;
 
+        SetBrowserFrameConsumer(null);
         SetShown(false);
         _disposed = true;
         _render?.Abort();
-        _window?.Dispose();
-        _window = null;
+    }
+
+    private bool IsActive => _window is not null || _browserFrameConsumer is not null;
+
+    private void UpdateCaptionActivity(bool wasActive)
+    {
+        if (wasActive == IsActive)
+            return;
+
+        _surface.Caption.SetDetachedActive(IsActive);
+        if (!IsActive)
+            _render?.Abort();
     }
 
     private void QueueRender()
     {
-        if (!_shown || _render?.Status == DispatcherOperationStatus.Pending)
+        if (!IsActive || _render?.Status is DispatcherOperationStatus.Pending or DispatcherOperationStatus.Executing)
             return;
 
         _render = _canvas.Dispatcher.InvokeAsync(() =>
         {
-            if (_shown)
+            if (IsActive)
                 Render();
         }, DispatcherPriority.Render);
     }
 
     private void Render()
     {
-        if (_window is not { } window)
-            return;
-
         _canvas.Measure(CanvasSize);
         _canvas.Arrange(new Rect(CanvasSize));
         _canvas.UpdateLayout();
-        _frame.Clear();
-        _frame.Render(_canvas);
-        if (_chromaMatte is { } matte)
+        var native = _window;
+        var nativeMatte = native is null ? null : _chromaMatte;
+        var opacity = _appearance!.Opacity;
+
+        if (_browserFrameConsumer is not null || nativeMatte is null)
+            RenderSurface(opacity);
+        if (_browserFrameConsumer is { } publish)
         {
+            _browserPixels ??= new byte[Stride * Height];
+            _frame.CopyPixels(_browserPixels, Stride, 0);
+            publish(_browserPixels);
+        }
+
+        if (native is null)
+            return;
+        if (nativeMatte is not null)
+        {
+            // The color-key matte uses geometric coverage and applies opacity itself.
+            if (_browserFrameConsumer is null || opacity != 1)
+                RenderSurface(1);
             _keyPixels ??= new int[Width * Height];
             _frame.CopyPixels(_keyPixels, Stride, 0);
-            matte.Apply(_keyPixels);
-            Marshal.Copy(_keyPixels, 0, window.Pixels, _keyPixels.Length);
+            nativeMatte.Apply(_keyPixels);
+            Marshal.Copy(_keyPixels, 0, native.Pixels, _keyPixels.Length);
         }
         else
         {
-            _frame.CopyPixels(Int32Rect.Empty, window.Pixels, Stride * Height, Stride);
+            _frame.CopyPixels(Int32Rect.Empty, native.Pixels, Stride * Height, Stride);
         }
-        window.Present(transparent: _chromaMatte is null);
+        native.Present(transparent: nativeMatte is null);
+    }
+
+    private void RenderSurface(double opacity)
+    {
+        _surface.Opacity = opacity;
+        _frame.Clear();
+        _frame.Render(_canvas);
     }
 }

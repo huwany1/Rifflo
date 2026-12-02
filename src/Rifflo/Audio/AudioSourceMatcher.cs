@@ -1,4 +1,5 @@
 using System.IO;
+using Rifflo.Media;
 
 namespace Rifflo.Audio;
 
@@ -9,31 +10,51 @@ internal sealed record ProcessIdentity(
 internal readonly record struct ActiveAudioSession(uint ProcessId, bool Muted, string? EndpointId = null, float? Peak = null);
 
 internal enum MatchState { Missing, Ambiguous, Waiting, Muted, Matched }
-internal enum MatchBasis { None, ExactIdentity, Executable, ShellRegistration, SignedKuGou }
+internal enum MatchBasis { None, ExactIdentity, Executable, ShellRegistration, SignedKuGou, NowPlayingSession }
 internal enum MatchReason
 {
-    NoIdentity, NoActiveAudio, ConflictingIdentity, MultipleInstances, UnverifiedProcessTree, UntrustedSignature, MutedSession, Matched
+    NoIdentity, NoActiveAudio, ConflictingIdentity, MultipleInstances, UnverifiedProcessTree, UntrustedSignature, MutedSession, Matched,
+    UnresolvedBrowserInstance, UnverifiedBrowserOwner
 }
 
 internal readonly record struct AudioMatch(MatchState State, MatchBasis Basis, MatchReason Reason,
     ProcessIdentity? Process = null, ProcessIdentity? Instance = null, string? RegistrationTarget = null,
-    IReadOnlyList<string>? EndpointIds = null);
+    IReadOnlyList<string>? EndpointIds = null, BrowserMediaOwner? BrowserOwner = null);
 
 internal static class AudioSourceMatcher
 {
+    internal const string EdgeExecutable = "msedge.exe";
+
     public static AudioMatch Match(
         string source, IReadOnlyDictionary<uint, ProcessIdentity> processes, IReadOnlyList<ActiveAudioSession> audio,
         Func<string, IReadOnlyList<string>>? registeredTargets = null, Func<ProcessIdentity, bool>? trustedKuGou = null,
-        IReadOnlyList<string>? competitors = null)
+        IReadOnlyList<string>? competitors = null, AudioOwnershipProbe? ownershipProbe = null,
+        BrowserMediaOwner? browserOwner = null)
     {
         AudioMatch match;
         if (Equal(source, "kugou") && trustedKuGou is not null)
             match = MatchInferred(source, processes, audio, registeredTargets, trustedKuGou);
         else
         {
-            var direct = MatchDirect(source, processes, audio);
-            match = direct.State == MatchState.Missing && registeredTargets is not null
-                ? MatchInferred(source, processes, audio, registeredTargets, null) : direct;
+            var direct = MatchDirect(source, processes, audio, ownershipProbe);
+            if (IsGenericEdgeSource(source))
+            {
+                var instances = EdgeInstanceCandidates(processes).Take(2).ToArray();
+                // A generic registration is insufficient if there is another
+                // plausible owner. A Shell target says nothing about the instance.
+                match = browserOwner is not null ? MatchBrowserOwner(source, processes, audio, browserOwner)
+                    : direct.State != MatchState.Ambiguous &&
+                    (instances.Length > 1 || (direct.Process is { } exact &&
+                        (instances.Length != 1 || instances[0].Id != exact.Id ||
+                         !Equal(Path.GetFileName(exact.ImagePath), EdgeExecutable))))
+                    ? new(MatchState.Ambiguous, direct.Basis, MatchReason.UnresolvedBrowserInstance)
+                    : direct;
+            }
+            else
+            {
+                match = direct.State == MatchState.Missing && registeredTargets is not null
+                    ? MatchInferred(source, processes, audio, registeredTargets, null) : direct;
+            }
         }
 
         if (match.Process is { } target && competitors is { Count: > 0 } &&
@@ -65,6 +86,11 @@ internal static class AudioSourceMatcher
             if (Equal(source, competitor))
                 continue;
 
+            // An ordinary browser media registration can come from an Edge tree
+            // even if another tree happens to have its exact window AppUserModelID.
+            if (IsGenericEdgeSource(competitor) && IsPossibleEdgeProcess(instance))
+                return true;
+
             if (processes.Values.Any(process => HasExactIdentity(process, competitor) && OverlapsInstance(process.Id)))
                 return true;
 
@@ -94,7 +120,8 @@ internal static class AudioSourceMatcher
     }
 
     private static AudioMatch MatchDirect(
-        string source, IReadOnlyDictionary<uint, ProcessIdentity> processes, IReadOnlyList<ActiveAudioSession> audio)
+        string source, IReadOnlyDictionary<uint, ProcessIdentity> processes, IReadOnlyList<ActiveAudioSession> audio,
+        AudioOwnershipProbe? ownershipProbe = null)
     {
         var basis = MatchBasis.ExactIdentity;
         if (processes.Values.Any(process => process.CreatedAt == 0 && HasExactIdentity(process, source)))
@@ -113,15 +140,37 @@ internal static class AudioSourceMatcher
                 : Equal(Path.GetFileName(process.ImagePath), executable)).ToArray();
         }
 
-        if (anchors.Length == 0)
-            return new(MatchState.Missing, MatchBasis.None, MatchReason.NoIdentity);
-
         var roots = anchors.Where(anchor => !anchors.Any(ancestor => ancestor.Id != anchor.Id &&
             DescendsFrom(anchor.Id, ancestor.Id, processes))).ToArray();
-        if (roots.Length != 1)
+        if (roots.Length > 1)
             return new(MatchState.Ambiguous, basis, MatchReason.MultipleInstances);
 
-        var root = roots[0];
+        var root = roots.SingleOrDefault();
+        if (ownershipProbe is not null && basis == MatchBasis.ExactIdentity && root is not null)
+            ownershipProbe.SelectedExactRoot = root;
+
+        if (root is null)
+            return new(MatchState.Missing, MatchBasis.None, MatchReason.NoIdentity);
+
+        return MatchOwnedTree(source, processes, audio, basis, root);
+    }
+
+    private static AudioMatch MatchBrowserOwner(string source, IReadOnlyDictionary<uint, ProcessIdentity> processes,
+        IReadOnlyList<ActiveAudioSession> audio, BrowserMediaOwner owner)
+    {
+        const MatchBasis basis = MatchBasis.NowPlayingSession;
+        if (!owner.IsCurrent || owner.WindowHandle == 0 || owner.CreatedAt <= 0 ||
+            !processes.TryGetValue(owner.ProcessId, out var root) || root.CreatedAt != owner.CreatedAt ||
+            !Equal(Path.GetFileName(root.ImagePath), EdgeExecutable) ||
+            (owner.ImagePath is { } image && !Equal(root.ImagePath, image)))
+            return new(MatchState.Ambiguous, basis, MatchReason.UnverifiedBrowserOwner, BrowserOwner: owner);
+
+        return MatchOwnedTree(source, processes, audio, basis, root) with { BrowserOwner = owner };
+    }
+
+    private static AudioMatch MatchOwnedTree(string source, IReadOnlyDictionary<uint, ProcessIdentity> processes,
+        IReadOnlyList<ActiveAudioSession> audio, MatchBasis basis, ProcessIdentity root)
+    {
         if (HasConflictingIdentity(root, source))
             return new(MatchState.Ambiguous, basis, MatchReason.ConflictingIdentity);
 
@@ -300,8 +349,33 @@ internal static class AudioSourceMatcher
         return Path.GetFileName(source);
     }
 
-    private static bool HasExactIdentity(ProcessIdentity process, string source) =>
+    internal static bool HasExactIdentity(ProcessIdentity process, string source) =>
         Equal(process.AppId, source) || process.WindowAppIds.Any(id => Equal(id, source));
+
+    internal static bool IsGenericEdgeSource(string source) => Equal(source, "MSEdge");
+
+    internal static IEnumerable<ProcessIdentity> EdgeInstanceCandidates(IReadOnlyDictionary<uint, ProcessIdentity> processes)
+    {
+        foreach (var process in processes.Values)
+        {
+            if (!IsPossibleEdgeProcess(process))
+                continue;
+
+            // A same-image child with no window identity can be grouped under its
+            // verified parent. An inaccessible process or stale parent cannot rule
+            // out a separate instance.
+            if (process.WindowAppIds.Count == 0 &&
+                processes.TryGetValue(process.ParentId, out var parent) &&
+                parent.CreatedAt > 0 && parent.CreatedAt < process.CreatedAt &&
+                process.ImagePath.Length != 0 && Equal(process.ImagePath, parent.ImagePath))
+                continue;
+
+            yield return process;
+        }
+    }
+
+    private static bool IsPossibleEdgeProcess(ProcessIdentity process) =>
+        Equal(process.SnapshotName, EdgeExecutable) || Equal(Path.GetFileName(process.ImagePath), EdgeExecutable);
 
     private static bool HasConflictingIdentity(ProcessIdentity process, string source) =>
         process.WindowAppIds.Count > 1 ||
@@ -322,7 +396,7 @@ internal static class AudioSourceMatcher
             (root.PackageFamily.Length != 0 && Equal(process.PackageFamily, root.PackageFamily));
     }
 
-    private static bool DescendsFrom(uint processId, uint ancestorId, IReadOnlyDictionary<uint, ProcessIdentity> processes,
+    internal static bool DescendsFrom(uint processId, uint ancestorId, IReadOnlyDictionary<uint, ProcessIdentity> processes,
         bool allowUnverified = false)
     {
         // A missing process identity may still have a parent link in the Toolhelp snapshot. Such

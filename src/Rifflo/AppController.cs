@@ -1,8 +1,10 @@
 using System.Diagnostics;
+using System.Net.Sockets;
 using System.Windows;
 using System.Windows.Threading;
 using Rifflo.Audio;
 using Rifflo.Media;
+using Rifflo.Obs;
 using Rifflo.Overlay;
 using Rifflo.Settings;
 
@@ -27,6 +29,9 @@ internal sealed class AppController : IDisposable
     private AppSettings _settings;
     private SettingsWindow? _settingsWindow;
     private BroadcastWindow? _broadcast;
+    private ObsBrowserSource? _obs;
+    private string? _obsFailure;
+    private int _obsDemandUpdatePending;
     private TrackState _track = TrackState.Empty;
     private TrackState _observedTrack = TrackState.Empty;
     private TrackState _appliedTrack = TrackState.Empty;
@@ -55,7 +60,8 @@ internal sealed class AppController : IDisposable
     {
         _application = application;
         _media = new MediaMonitor { TestSourcePrefix = testMediaPrefix };
-        _audio = new AudioMonitor(collectDiagnostics: _diagnostics is not null || _eventTrace is not null);
+        _audio = new AudioMonitor(collectDiagnostics: _diagnostics is not null || _eventTrace is not null,
+            collectOwnershipEvidence: _diagnostics is not null);
         _settings = _store.Load();
         _levels = new float[_settings.BarCount];
         _frames.SetFrameRate(_settings.AnimationFrameRate);
@@ -94,7 +100,8 @@ internal sealed class AppController : IDisposable
     {
         _eventTrace?.Write(new { Kind = "AppStarted", StopwatchTimestamp = Stopwatch.GetTimestamp(),
             StopwatchFrequency = Stopwatch.Frequency, FrameRate = _settings.AnimationFrameRate });
-        UpdateBroadcastWindow();
+        UpdateObsSource();
+        UpdateBroadcastOutputs();
         _diagnosticTimer?.Start();
         WriteDiagnosticSnapshot();
         _ = StartMediaAsync();
@@ -109,6 +116,7 @@ internal sealed class AppController : IDisposable
         {
             _settingsWindow = new SettingsWindow();
             _settingsWindow.SetSettings(_settings);
+            UpdateObsSourceStatus();
             _settingsWindow.SetSources(_media.Sources);
             _settingsWindow.SetSaveStatus(_saveSucceeded);
             _settingsWindow.OptionsUpdated += UpdateSettings;
@@ -181,6 +189,7 @@ internal sealed class AppController : IDisposable
         _disposed = true;
         _eventTrace?.Write(new { Kind = "AppStopping", StopwatchTimestamp = Stopwatch.GetTimestamp() });
         SetSpectrumFramesRunning(false);
+        StopObsSource();
         CloseBroadcastWindow();
         _frames.Dispose();
         _pauseTail.Stop();
@@ -584,15 +593,17 @@ internal sealed class AppController : IDisposable
         var oldSettings = _settings;
         _settings = settings;
         var broadcastChanged = settings.BroadcastCaptureEnabled != oldSettings.BroadcastCaptureEnabled;
+        var obsChanged = settings.ObsBrowserSourceEnabled != oldSettings.ObsBrowserSourceEnabled;
         _eventTrace?.Write(new { Kind = "SettingsUpdated", StopwatchTimestamp = Stopwatch.GetTimestamp(), settings.AnimationFrameRate,
-            settings.LiveCaptureEnabled, settings.SpectrumEnabled, settings.BroadcastCaptureEnabled });
+            settings.LiveCaptureEnabled, settings.SpectrumEnabled, settings.BroadcastCaptureEnabled, settings.ObsBrowserSourceEnabled });
         if (settings.AnimationFrameRate != oldSettings.AnimationFrameRate)
             _frames.SetFrameRate(settings.AnimationFrameRate);
 
         var otherSettingsChanged = settings != (oldSettings with
         {
             AnimationFrameRate = settings.AnimationFrameRate,
-            BroadcastCaptureEnabled = settings.BroadcastCaptureEnabled
+            BroadcastCaptureEnabled = settings.BroadcastCaptureEnabled,
+            ObsBrowserSourceEnabled = settings.ObsBrowserSourceEnabled
         });
         if (otherSettingsChanged)
         {
@@ -604,17 +615,20 @@ internal sealed class AppController : IDisposable
                 ApplyPosition();
             ApplyAppearance();
         }
-        if (broadcastChanged)
-            UpdateBroadcastWindow();
+        if (obsChanged)
+            UpdateObsSource();
+        if (broadcastChanged || obsChanged)
+            UpdateBroadcastOutputs();
 
         _settingsWindow?.SetSettings(_settings);
+        UpdateObsSourceStatus();
         _needsSave = true;
         _save.Stop();
-        if (broadcastChanged)
+        if (broadcastChanged || obsChanged)
             SaveSettings();
         else
             _save.Start();
-        if (otherSettingsChanged || broadcastChanged)
+        if (otherSettingsChanged || broadcastChanged || obsChanged)
             Refresh();
         else
             UpdateTray();
@@ -635,22 +649,77 @@ internal sealed class AppController : IDisposable
         UpdateBroadcastPlayback();
     }
 
-    private void UpdateBroadcastWindow()
+    private void UpdateObsSource()
     {
-        if (!_settings.BroadcastCaptureEnabled)
+        _obsFailure = null;
+        if (!_settings.ObsBrowserSourceEnabled)
+        {
+            StopObsSource();
+            return;
+        }
+
+        try
+        {
+            _obs = new ObsBrowserSource();
+            _obs.SubscriberDemandChanged += ObsSubscriberDemandChanged;
+        }
+        catch (SocketException error)
+        {
+            Debug.WriteLine(error);
+            var port = ObsBrowserSource.Port;
+            _obsFailure = error.SocketErrorCode == SocketError.AddressAlreadyInUse
+                ? $"本机端口 {port} 已被占用。请关闭占用端口的程序，再关闭并重新开启 OBS 浏览器源。"
+                : $"无法打开本机端口 {port}。请检查本机安全软件和端口占用情况，再关闭并重新开启 OBS 浏览器源。";
+        }
+    }
+
+    private void UpdateObsSourceStatus() => _settingsWindow?.SetObsBrowserSourceStatus(_obs is not null, _obsFailure);
+
+    private void StopObsSource()
+    {
+        if (_obs is not { } obs)
+            return;
+        _obs = null;
+        obs.SubscriberDemandChanged -= ObsSubscriberDemandChanged;
+        obs.Dispose();
+    }
+
+    private void ObsSubscriberDemandChanged()
+    {
+        var dispatcher = _application.Dispatcher;
+        if (dispatcher.HasShutdownStarted || Interlocked.Exchange(ref _obsDemandUpdatePending, 1) != 0)
+            return;
+
+        dispatcher.InvokeAsync(() =>
+        {
+            Interlocked.Exchange(ref _obsDemandUpdatePending, 0);
+            if (_disposed)
+                return;
+            UpdateBroadcastOutputs();
+            Refresh();
+        }, DispatcherPriority.Normal);
+    }
+
+    private void UpdateBroadcastOutputs()
+    {
+        var nativeEnabled = _settings.BroadcastCaptureEnabled;
+        Action<ReadOnlySpan<byte>>? publish = _obs is { HasSubscribers: true } obs ? obs.PublishFrame : null;
+        if (!nativeEnabled && publish is null)
         {
             CloseBroadcastWindow();
             return;
         }
 
-        if (_broadcast is not null)
-            return;
+        if (_broadcast is null)
+        {
+            _broadcast = new BroadcastWindow(_frames);
+            _broadcast.ApplySettings(_settings);
+            UpdateBroadcastPlayback();
+            DrawBroadcastSpectrum(Stopwatch.GetTimestamp());
+        }
 
-        _broadcast = new BroadcastWindow(_frames);
-        _broadcast.ApplySettings(_settings);
-        UpdateBroadcastPlayback();
-        DrawBroadcastSpectrum(Stopwatch.GetTimestamp());
-        _broadcast.SetShown(true);
+        _broadcast.SetBrowserFrameConsumer(publish);
+        _broadcast.SetShown(nativeEnabled);
     }
 
     private void CloseBroadcastWindow()
@@ -816,6 +885,9 @@ internal sealed class AppController : IDisposable
             BroadcastPlayback = _broadcast is null ? null : _broadcastSpectrum.Playback.ToString(),
             BroadcastBands = _broadcast is null ? null : _broadcastSpectrum.Bands.ToArray(),
             BroadcastBackground = _settings.BroadcastBackground.ToString(),
+            _settings.ObsBrowserSourceEnabled,
+            ObsBrowserSourceListening = _obs is not null,
+            ObsBrowserSourceHasSubscribers = _obs?.HasSubscribers == true,
             SettingsVisible = _settingsWindow?.IsVisible == true,
             _settings.PositionLocked,
             _settings.SpectrumEnabled,

@@ -9,8 +9,13 @@ namespace Rifflo.Audio;
 public sealed partial class AudioMonitor
 {
     public AudioMonitor(bool collectDiagnostics = false)
+        : this(collectDiagnostics, collectOwnershipEvidence: false)
+    {
+    }
+
+    internal AudioMonitor(bool collectDiagnostics, bool collectOwnershipEvidence)
         : this(static (sessions, topology) => new WindowsAudioSource(sessions, topology),
-            WindowsAudioRecorder.OpenAsync, AudioTiming.Default, collectDiagnostics)
+            WindowsAudioRecorder.OpenAsync, AudioTiming.Default, collectDiagnostics, collectOwnershipEvidence)
     {
     }
 }
@@ -22,7 +27,8 @@ internal sealed class WindowsAudioSource(Action sessionChanged, Action topologyC
     private AudioEndpointSessions? endpoints;
     private int deviceRevision = -1;
 
-    public AudioObservation Inspect(string source, AudioCompetition competition, int revision, bool includeLevels, CancellationToken token)
+    public AudioObservation Inspect(string source, AudioCompetition competition, int revision, bool includeLevels,
+        bool includeOwnershipEvidence, BrowserMediaOwner? browserOwner, CancellationToken token)
     {
         endpoints ??= new AudioEndpointSessions(sessionChanged, topologyChanged);
         if (revision != deviceRevision)
@@ -35,12 +41,25 @@ internal sealed class WindowsAudioSource(Action sessionChanged, Action topologyC
         if (!endpoints.HasDevices)
             throw new InvalidOperationException("No active audio output device.");
 
+        var ownershipProbe = includeOwnershipEvidence ? new AudioOwnershipProbe() : null;
+        var startedAt = ownershipProbe is not null ? Stopwatch.GetTimestamp() : 0;
         var active = endpoints.ReadActive(includeLevels);
         token.ThrowIfCancellationRequested();
         var processes = ProcessSnapshot.Read(source, active, competition.Sources);
         token.ThrowIfCancellationRequested();
-        var match = AudioSourceMatcher.Match(source, processes, active, LookupExecutableTargets, kuGouTrust.IsTrusted, competition.Sources);
-        return new(match, includeLevels ? active : []);
+        if (browserOwner is not null && ProcessSnapshot.ReadBrowserOwner(browserOwner.ProcessId, browserOwner.WindowHandle)?.CreatedAt
+            != browserOwner.CreatedAt)
+            browserOwner.Revoke();
+
+        var match = AudioSourceMatcher.Match(source, processes, active, LookupExecutableTargets, kuGouTrust.IsTrusted,
+            competition.Sources, ownershipProbe, browserOwner);
+        var ownership = ownershipProbe?.Describe(source, processes, active, startedAt, Stopwatch.GetTimestamp());
+        if (ownership is not null && browserOwner is not null)
+            ownership = ownership with
+            {
+                BrowserOwner = new(browserOwner.ProcessId, browserOwner.CreatedAt, browserOwner.WindowHandle.ToInt64(), browserOwner.IsCurrent)
+            };
+        return new(match, includeLevels ? active : [], ownership);
 
         IReadOnlyList<string> LookupExecutableTargets(string id)
         {

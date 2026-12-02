@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json.Serialization;
 using Rifflo.Media;
 
 namespace Rifflo.Audio;
@@ -11,11 +12,13 @@ internal sealed record AudioTiming(int MatchGrace, int ActivationTimeout, int Fi
     public int RetryDelay(int failures) => WaitingInterval * 2 + RetryStep * Math.Min(4, failures);
 }
 
-internal sealed record AudioObservation(AudioMatch Match, IReadOnlyList<ActiveAudioSession> Sessions);
+internal sealed record AudioObservation(AudioMatch Match, IReadOnlyList<ActiveAudioSession> Sessions,
+    AudioOwnershipEvidence? OwnershipEvidence = null);
 
 internal interface IAudioSource : IDisposable
 {
-    AudioObservation Inspect(string source, AudioCompetition competition, int topology, bool includeLevels, CancellationToken token);
+    AudioObservation Inspect(string source, AudioCompetition competition, int topology, bool includeLevels,
+        bool includeOwnershipEvidence, BrowserMediaOwner? browserOwner, CancellationToken token);
 }
 
 internal delegate void AudioPacket(ReadOnlySpan<byte> data, bool silent, bool discontinuity, long capturedAt);
@@ -39,6 +42,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
     private readonly Func<ProcessIdentity, CancellationToken, Task<IAudioRecorder?>> openRecorder;
     private readonly AudioTiming timing;
     private readonly bool collectDiagnostics;
+    private readonly bool collectOwnershipEvidence;
     private Published view = new(new(AudioCaptureState.Idle, AudioCaptureReason.None, false, "", 0));
     private TrackState? mediaSelection;
     private Request? current;
@@ -54,12 +58,14 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
     private float bandWakeThreshold;
 
     internal AudioMonitor(Func<Action, Action, IAudioSource> createSource,
-        Func<ProcessIdentity, CancellationToken, Task<IAudioRecorder?>> openRecorder, AudioTiming timing, bool collectDiagnostics = false)
+        Func<ProcessIdentity, CancellationToken, Task<IAudioRecorder?>> openRecorder, AudioTiming timing,
+        bool collectDiagnostics = false, bool collectOwnershipEvidence = false)
     {
         this.createSource = createSource;
         this.openRecorder = openRecorder;
         this.timing = timing;
         this.collectDiagnostics = collectDiagnostics;
+        this.collectOwnershipEvidence = collectOwnershipEvidence;
     }
 
     public event Action? StatusChanged;
@@ -107,7 +113,8 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
             match?.Reason.ToString() ?? snapshot.Status.Reason.ToString(), target?.Id, target?.ImagePath, target?.CreatedAt,
             instance?.Id, instance?.ImagePath, match?.RegistrationTarget, snapshot.Status.Recording,
             snapshot.Capture?.IsApproved == true, snapshot.Observation?.Sessions ?? [], snapshot.Capture?.ConnectionId,
-            Interlocked.Read(ref nativeOpenCount), snapshot.Capture?.SampleGeneration, match?.EndpointIds ?? []);
+            Interlocked.Read(ref nativeOpenCount), snapshot.Capture?.SampleGeneration, match?.EndpointIds ?? [],
+            snapshot.Observation?.OwnershipEvidence);
     }
 
     public Task SelectAsync(string source, CancellationToken token) => SelectAsync(source, AudioCompetition.Empty, token);
@@ -153,14 +160,18 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
             if (disposed)
                 return;
 
-            mediaSelection = state;
+            var previous = mediaSelection;
+            Volatile.Write(ref mediaSelection, state);
             if (current is not { } selected)
                 return;
 
+            bool changedBrowserMedia = (previous?.BrowserOwner is not null || state.BrowserOwner is not null) &&
+                (!ReferenceEquals(previous?.BrowserOwner, state.BrowserOwner) || previous?.Title != state.Title ||
+                    previous?.Artist != state.Artist || previous?.CaptionRevision != state.CaptionRevision);
             var now = Stopwatch.GetTimestamp();
             var observedAt = state.ObservedAt == 0 ? now : state.ObservedAt;
             var transition = selected.Transition;
-            if (MatchesSelection(selected, state))
+            if (!changedBrowserMedia && MatchesSelection(selected, state))
             {
                 if (state.IsTransition && view is { Status.State: AudioCaptureState.Live, Capture: { } capture } &&
                     capture.IsAlive)
@@ -648,6 +659,21 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
             if (!IsValid(evidence))
                 return;
 
+            if (inspected.OwnershipEvidence is { } ownership)
+            {
+                inspected = inspected with
+                {
+                    OwnershipEvidence = ownership with
+                    {
+                        RequestGeneration = request.Generation,
+                        MediaSessionId = request.SessionId,
+                        EvidenceEpoch = evidence,
+                        TopologyRevision = topology,
+                        BrowserOwnerProbeStatus = AudioSourceMatcher.IsGenericEdgeSource(request.Source)
+                            ? Volatile.Read(ref owner.mediaSelection)?.BrowserOwnerProbeStatus : null
+                    }
+                };
+            }
             observation = inspected;
             var match = inspected.Match;
             if (request.Transition is { } transition)
@@ -780,8 +806,9 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
                 {
                     attemptToken.ThrowIfCancellationRequested();
                     Interlocked.Increment(ref owner.matchAttemptCount);
+                    var browserOwner = Volatile.Read(ref owner.mediaSelection)?.BrowserOwner;
                     return Task.FromResult(lease.Backend.Inspect(request.Source, request.Competition, revision,
-                        owner.collectDiagnostics, attemptToken));
+                        owner.collectDiagnostics, owner.collectOwnershipEvidence, browserOwner, attemptToken));
                 });
                 return await pending.WaitAsync(TimeSpan.FromMilliseconds(budget), request.Token).ConfigureAwait(false);
             }
@@ -819,7 +846,8 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
                     return null;
 
                 var connectionId = Interlocked.Increment(ref owner.nativeOpenCount);
-                var opened = new Capture(owner, request, target, match.Instance ?? target, match.EndpointIds ?? [], device, connectionId);
+                var opened = new Capture(owner, request, target, match.Instance ?? target, match.EndpointIds ?? [],
+                    match.BrowserOwner, device, connectionId);
                 owner.EmitTrace("AudioNativeOpened", opened);
                 try
                 {
@@ -945,7 +973,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
     }
 
     private sealed class Capture(AudioMonitor owner, Request request, ProcessIdentity process, ProcessIdentity instance,
-        IReadOnlyList<string> endpointIds, IAudioRecorder recorder, long connectionId)
+        IReadOnlyList<string> endpointIds, BrowserMediaOwner? browserOwner, IAudioRecorder recorder, long connectionId)
     {
         private readonly object packetGate = new();
         private long sampleGeneration = Interlocked.Increment(ref owner.sampleGeneration);
@@ -971,7 +999,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
         public long StartedAt { get; private set; }
         public long LastPacket => Volatile.Read(ref lastPacket);
         public bool IsApproved => Volatile.Read(ref approvedEpoch) == request.Evidence &&
-            Volatile.Read(ref stopped) == 0 && request.IsCurrent;
+            Volatile.Read(ref stopped) == 0 && request.IsCurrent && browserOwner?.IsCurrent != false;
         public bool IsAlive
         {
             get
@@ -993,6 +1021,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
         }
 
         public bool Matches(AudioMatch match) => match.Process is { } target && SameInstance(Process, target) &&
+            ReferenceEquals(browserOwner, match.BrowserOwner) &&
             SameInstance(instance, match.Instance ?? target) && EndpointIds.SequenceEqual(match.EndpointIds ?? [], StringComparer.Ordinal);
 
         private static bool SameInstance(ProcessIdentity left, ProcessIdentity right) =>
@@ -1003,7 +1032,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
         {
             lock (packetGate)
             {
-                if (Volatile.Read(ref stopped) != 0)
+                if (Volatile.Read(ref stopped) != 0 || browserOwner?.IsCurrent == false)
                     return false;
                 if (playingAt != 0)
                 {
@@ -1133,7 +1162,8 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
 internal sealed record AudioDiagnosticSnapshot(string Source, string? State, string? Basis, string? Reason,
     uint? TargetProcessId, string? TargetImagePath, long? TargetCreatedAt, uint? InstanceProcessId, string? InstanceImagePath,
     string? RegistrationTarget, bool Recording, bool Approved, IReadOnlyList<ActiveAudioSession> Sessions,
-    long? ConnectionId, long NativeOpenCount, long? SampleGeneration, IReadOnlyList<string> EndpointIds);
+    long? ConnectionId, long NativeOpenCount, long? SampleGeneration, IReadOnlyList<string> EndpointIds,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] AudioOwnershipEvidence? OwnershipEvidence);
 
 internal sealed record AudioCaptureEvent(string Kind, long Timestamp, string Source, long RequestGeneration,
     long SampleGeneration, long ConnectionId, long NativeOpenCount, uint ProcessId, long ProcessCreatedAt,

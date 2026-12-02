@@ -17,7 +17,6 @@ internal sealed class BroadcastNativeWindow : IDisposable
     private const int WindowPositionChanging = 0x0046;
     private const int DpiChanged = 0x02E0;
     private const int PrintClient = 0x0318;
-    private const int HideWindow = 0;
     private const uint KeepSize = 0x0001;
     private const uint KeepPosition = 0x0002;
     private const uint KeepOrder = 0x0004;
@@ -110,8 +109,6 @@ internal sealed class BroadcastNativeWindow : IDisposable
         if (!SetWindowPos(Handle, Bottom, origin.X, origin.Y, 0, 0, KeepSize | DoNotActivate | ShowWindowFlag))
             throw new Win32Exception();
     }
-
-    internal void Hide() => ShowWindow(Handle, HideWindow);
 
     public void Dispose()
     {
@@ -322,8 +319,6 @@ internal sealed class BroadcastNativeWindow : IDisposable
     private static extern nint BeginPaint(nint window, out PaintInfo paint);
     [DllImport("user32.dll")]
     private static extern bool EndPaint(nint window, ref PaintInfo paint);
-    [DllImport("user32.dll")]
-    private static extern bool ShowWindow(nint window, int command);
     [DllImport("user32.dll")]
     private static extern bool DestroyWindow(nint window);
     [DllImport("user32.dll", SetLastError = true)]

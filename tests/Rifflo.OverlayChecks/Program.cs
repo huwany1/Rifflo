@@ -30,6 +30,17 @@ internal static class Program
             BroadcastRenderingChecks.Run();
             return;
         }
+        if (args is ["--obs-rendering"])
+        {
+            ObsRenderingChecks.Run();
+            return;
+        }
+        if (args is ["--obs-fixture", var port, var obsDirectory, "white" or "asymmetric", "1" or "0.5", "static" or "30" or "60"])
+        {
+            ObsRenderingChecks.ServeFixture(int.Parse(port), obsDirectory, args[3] == "white",
+                args[4] == "1" ? 1 : .5, args[5] == "static" ? null : int.Parse(args[5]));
+            return;
+        }
         if (args is ["--broadcast-chroma-frames", var directory])
         {
             BroadcastRenderingChecks.CaptureChromaFrames(directory);
@@ -40,7 +51,7 @@ internal static class Program
             BroadcastRenderingChecks.CapturePublishedChromaFrames(assembly, releaseDirectory);
             return;
         }
-        Require(args.Length == 0, "Usage: Rifflo.OverlayChecks [--rendering-smoke default|software | --broadcast-rendering]");
+        Require(args.Length == 0, "Usage: Rifflo.OverlayChecks [--rendering-smoke default|software | --broadcast-rendering | --obs-rendering | --obs-fixture <port> <directory> <white|asymmetric> <1|0.5> <static|30|60>]");
 
         CheckFrameCadence();
         CheckIdleClock();
@@ -58,6 +69,7 @@ internal static class Program
         PlaybackTransitionChecks.Run();
         BroadcastCaptureWindowChecks.Run();
         BroadcastRenderingChecks.CheckChromaMatte();
+        ObsRenderingChecks.Run();
         Console.WriteLine("OverlayChecks passed: 144 Hz cadence, stalled frames, switch continuity, idle scheduling, marquee timing and subpixel rendering, text, layout, spectrum modes, preset rendering and fade, and settings migration.");
     }
 
@@ -400,15 +412,24 @@ internal static class Program
     private static void CheckSpectrumDrawing()
     {
         var spectrum = new SpectrumView();
-        var levels = Enumerable.Repeat(0.4f, 16).ToArray();
+        var levels = new float[AppSettings.Defaults.BarCount];
         levels[7] = 1;
         spectrum.SetBands(levels);
         Arrange(spectrum);
-        var drawing = VisualTreeHelper.GetDrawing(spectrum)?.Bounds ?? Rect.Empty;
-        Check(0, drawing.Left, "outer stroke starts on the spectrum's left edge");
-        Check(0, drawing.Top, "full bar reaches the top of the spectrum");
-        Check(spectrum.ActualHeight, drawing.Bottom, "outer stroke ends at the bar baseline");
-        Check(spectrum.ActualWidth, drawing.Right, "last bar stays inside the spectrum");
+        var width = (int)spectrum.ActualWidth;
+        var height = (int)spectrum.ActualHeight;
+        var image = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        image.Render(spectrum);
+        var pixels = new int[width * height];
+        image.CopyPixels(pixels, width * 4, 0);
+        Check(254, width, "32 bars span the full row");
+        for (var y = 0; y < height; y++)
+        for (var x = 0; x < width; x++)
+        {
+            var filled = x % 8 < 6 && (x / 8 == 7 || y >= height - 6);
+            Require(pixels[y * width + x] == (filled ? -1 : 0),
+                $"Expected solid white bars with square corners and transparent gaps at ({x}, {y}).");
+        }
     }
 
     private static void CheckPresetAnimation()

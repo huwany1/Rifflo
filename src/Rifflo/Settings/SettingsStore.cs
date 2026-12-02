@@ -80,6 +80,7 @@ internal sealed class PositionLockedSettingConverter() : CompatibleSettingConver
 internal sealed class LiveCaptureEnabledSettingConverter() : CompatibleSettingConverter<bool>(AppSettings.Defaults.LiveCaptureEnabled);
 internal sealed class BroadcastCaptureEnabledSettingConverter() : CompatibleSettingConverter<bool>(AppSettings.Defaults.BroadcastCaptureEnabled);
 internal sealed class BroadcastBackgroundSettingConverter() : CompatibleSettingConverter<BroadcastBackground>(AppSettings.Defaults.BroadcastBackground);
+internal sealed class ObsBrowserSourceEnabledSettingConverter() : CompatibleSettingConverter<bool>(AppSettings.Defaults.ObsBrowserSourceEnabled);
 
 internal sealed class AnimationFrameRateSettingConverter : JsonConverter<int>
 {

@@ -316,6 +316,46 @@ internal static class AudioMonitorChecks
             bands.All(level => level == 0), "Stopping rejects late packets and suppresses retry, FFTs, and visible bands.");
     }
 
+    public static async Task OwnershipDiagnostics()
+    {
+        var fixture = new Fixture
+        {
+            Match = _ => new(MatchState.Waiting, MatchBasis.ExactIdentity, MatchReason.NoActiveAudio),
+            OwnershipEvidence = new(1000, 1010, null, [], 0, [], 0)
+        };
+        foreach (var (collectDiagnostics, collectOwnershipEvidence) in new[] { (false, false), (true, false), (true, true) })
+        {
+            await using var monitor = fixture.CreateMonitor(collectDiagnostics, collectOwnershipEvidence);
+            var track = new TrackState("MSEdge", "Fixture", "", PlayState.Playing) { SessionId = 147 };
+            monitor.ObserveMediaSelection(track);
+            await monitor.SelectAsync(track.Source, AudioCompetition.Empty, CancellationToken.None, track.SessionId)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            var status = monitor.CaptureStatus;
+            var diagnostics = monitor.ReadDiagnostics() ?? throw new InvalidOperationException("Missing audio diagnostics.");
+            Check(status is { State: AudioCaptureState.Fallback, Reason: AudioCaptureReason.MatchTimeout, Recording: false } &&
+                monitor.CaptureAttemptCount == 0 && diagnostics is { State: "Waiting", Reason: "NoActiveAudio" },
+                "Ownership diagnostics must not change capture or fallback.");
+            if (!collectOwnershipEvidence)
+            {
+                var json = System.Text.Json.JsonSerializer.Serialize(diagnostics, new System.Text.Json.JsonSerializerOptions(
+                    System.Text.Json.JsonSerializerDefaults.Web));
+                Check(diagnostics.OwnershipEvidence is null && !json.Contains("\"ownershipEvidence\"", StringComparison.Ordinal),
+                    "Without opt-in, the backend's evidence must not be collected or appear in the diagnostic snapshot.");
+                continue;
+            }
+
+            Check(diagnostics.OwnershipEvidence is
+                { InspectionStartedAt: 1000, InspectionCompletedAt: 1010, MediaSessionId: 147, EvidenceEpoch: 0, TopologyRevision: 0 } evidence &&
+                evidence.RequestGeneration == status.Generation,
+                "The ownership evidence must carry the accepted timestamp, request, session and topology.");
+            fixture.LastSource.Changed();
+            await WaitFor(() => monitor.ReadDiagnostics()?.OwnershipEvidence is { EvidenceEpoch: 1, TopologyRevision: 0 });
+            fixture.LastSource.TopologyChanged();
+            await WaitFor(() => monitor.ReadDiagnostics()?.OwnershipEvidence is { EvidenceEpoch: 2, TopologyRevision: 1 } refreshed &&
+                refreshed.RequestGeneration == status.Generation);
+        }
+    }
+
     public static async Task CompetitionChanges()
     {
         var fixture = new Fixture { MatchCompetition = AudioOwnershipChecks.BrowserMatch };
@@ -381,6 +421,122 @@ internal static class AudioMonitorChecks
         await late.Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Check(pending.IsCanceled && late.StartedAt == 0 && !monitor.CaptureStatus.Recording,
             "A competing media identity revokes prior approval even if an unbound recorder returns later.");
+    }
+
+    public static async Task BrowserOwnerChangesWithSameMedia()
+    {
+        const string app = "MSEdge";
+        const string edge = @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+        var exact = new ProcessIdentity(100, 0, 1000, edge, "", "", [app]);
+        var other = new ProcessIdentity(200, 0, 2000, edge, "", "", ["MSEdge.Independent.Default"]);
+        var processes = new Dictionary<uint, ProcessIdentity> { [exact.Id] = exact, [other.Id] = other };
+        var events = new ConcurrentQueue<AudioCaptureEvent>();
+        var fixture = new Fixture
+        {
+            MatchBrowserOwner = (source, owner) => AudioSourceMatcher.Match(source, processes,
+                [new(exact.Id, false, "output"), new(other.Id, false, "output")], browserOwner: owner)
+        };
+        await using var monitor = fixture.CreateMonitor();
+        monitor.Trace += events.Enqueue;
+        var firstOwner = new BrowserMediaOwner(exact.Id, exact.CreatedAt, 100);
+        var nextOwner = new BrowserMediaOwner(other.Id, other.CreatedAt, 200);
+        var until = Stopwatch.GetTimestamp() + 30 * Stopwatch.Frequency;
+        firstOwner.Renew(until);
+        nextOwner.Renew(until);
+
+        var playing = new TrackState(app, "Same title", "Same artist", PlayState.Playing)
+        {
+            SessionId = 7,
+            BrowserOwner = firstOwner
+        };
+        var low = Tone(200, SpectrumAnalyzer.Size);
+        var recorder = await Play(fixture, monitor, playing, low);
+        Check(recorder.Target == exact, "The first owner authorizes its own recorder.");
+        var initial = events.Single(evt => evt.Kind == "AudioFirstFft");
+        var stale = recorder.CaptureCallback()!;
+        var packets = monitor.PacketCount;
+        var ffts = monitor.FftCount;
+
+        var rebound = playing with { BrowserOwner = nextOwner };
+        monitor.ObserveMediaSelection(rebound);
+        stale(low, false, false, Stopwatch.GetTimestamp());
+        var bars = new float[AudioMonitor.BandCount];
+        monitor.ReadBands(bars, 1);
+        Check(monitor.CaptureStatus.State == AudioCaptureState.Idle && monitor.PacketCount == packets &&
+            monitor.FftCount == ffts && bars.All(level => level == 0),
+            "Changing the authenticated owner outdates the old request even when source, title, artist and session ID are the same.");
+        await recorder.Disposed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        var current = await Play(fixture, monitor, rebound, Tone(6000, SpectrumAnalyzer.Size));
+        var fresh = events.Single(evt => evt.Kind == "AudioFirstFft" && evt.ConnectionId != initial.ConnectionId);
+        Check(current.Target == other && fresh.RequestGeneration > initial.RequestGeneration &&
+            fresh.SampleGeneration != initial.SampleGeneration && fresh.PeakBand > initial.PeakBand + 35,
+            "A new request follows the new owner, with its own recorder and spectrum generation.");
+
+        nextOwner.Revoke();
+        current.Emit(low);
+        Check(monitor.PacketCount == packets + 1 && monitor.FftCount == ffts + 1,
+            "Packets arriving after the owner proof is revoked cannot enter an approved native recorder.");
+        await WaitFor(() => monitor.CaptureStatus is { State: AudioCaptureState.Fallback, Recording: false });
+    }
+
+    public static async Task BrowserPidReuseRecovery()
+    {
+        const string app = "MSEdge._/player.html.fixture.Default";
+        const string edge = @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+        var root = new ProcessIdentity(100, 0, 1000, edge, "", "", [app]);
+        var child = new ProcessIdentity(101, root.Id, 1100, edge, "", "", []);
+        var reusedRoot = root with { CreatedAt = 2000 };
+        var newChild = child with { Id = 102, CreatedAt = 2100 };
+        var events = new ConcurrentQueue<AudioCaptureEvent>();
+        var fixture = new Fixture { Match = _ => Inspect(root, child) };
+        await using var monitor = fixture.CreateMonitor();
+        monitor.Trace += events.Enqueue;
+        var playing = new TrackState(app, "Fixture A", "", PlayState.Playing) { SessionId = 7 };
+        var low = Tone(200, SpectrumAnalyzer.Size);
+        var original = await Play(fixture, monitor, playing, low);
+        var generation = monitor.CaptureStatus.Generation;
+        var firstFft = events.Single(evt => evt.Kind == "AudioFirstFft");
+        var latePacket = original.CaptureCallback()!;
+        var oldPackets = monitor.PacketCount;
+        var oldFfts = monitor.FftCount;
+
+        Check(Inspect(reusedRoot, child) is { State: MatchState.Waiting, Process: null },
+            "A stale audio child's older creation time cannot verify membership of the reused browser PID.");
+        fixture.Match = _ => Inspect(reusedRoot, child);
+        fixture.LastSource.Changed();
+        latePacket(low, false, false, Stopwatch.GetTimestamp());
+        await WaitFor(() => monitor.CaptureStatus is { State: AudioCaptureState.Fallback, Recording: false });
+        await original.Disposed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Check(monitor.PacketCount == oldPackets && monitor.FftCount == oldFfts,
+            "The disconnected or stale process contributed no later packets or FFTs.");
+
+        fixture.Match = _ => Inspect(reusedRoot, newChild);
+        var recoveryStarted = Stopwatch.GetTimestamp();
+        fixture.LastSource.Changed();
+        await WaitFor(() => monitor.ReadDiagnostics() is { Approved: true, TargetProcessId: 100, TargetCreatedAt: 2000 });
+        Check(monitor.CaptureStatus.Generation == generation && monitor.CaptureStatus.State != AudioCaptureState.Live &&
+            fixture.Created == 2 && fixture.LastRecorder.Target == reusedRoot,
+            "The same request approves a new recorder keyed to the reused PID's fresh creation time before audio arrives.");
+        latePacket(low, false, false, Stopwatch.GetTimestamp());
+        Check(monitor.PacketCount == oldPackets && monitor.FftCount == oldFfts,
+            "Even a late callback with a current timestamp cannot enter the new recorder's sample history.");
+
+        var halfHigh = Tone(6000, SpectrumAnalyzer.Size / 2);
+        fixture.LastRecorder.Emit(halfHigh);
+        await WaitFor(() => monitor.CaptureStatus.State == AudioCaptureState.Live);
+        Check(monitor.PacketCount == oldPackets + 1 && monitor.FftCount == oldFfts,
+            "A new packet makes the rebound source live before a complete fresh FFT window exists.");
+        fixture.LastRecorder.Emit(halfHigh);
+        var newFft = events.Single(evt => evt.Kind == "AudioFirstFft" && evt.ConnectionId != firstFft.ConnectionId);
+        Check(monitor.PacketCount == oldPackets + 2 && monitor.FftCount == oldFfts + 1 &&
+            newFft.ProcessCreatedAt == reusedRoot.CreatedAt && newFft.SampleGeneration != firstFft.SampleGeneration &&
+            newFft.PeakBand > firstFft.PeakBand + 35,
+            "New high-frequency packets produce exactly one fresh high-frequency FFT for the replacement process.");
+        Console.WriteLine($"  Edge PID reuse fixture recovered to a new FFT in {Stopwatch.GetElapsedTime(recoveryStarted, newFft.Timestamp).TotalMilliseconds:F0} ms.");
+
+        static AudioMatch Inspect(ProcessIdentity root, ProcessIdentity child) => AudioSourceMatcher.Match(app,
+            new Dictionary<uint, ProcessIdentity> { [root.Id] = root, [child.Id] = child }, [new(child.Id, false, "output")]);
     }
 
     public static async Task SameSessionTransition()
@@ -611,12 +767,14 @@ internal static class AudioMonitorChecks
         private FakeSource? activeSource;
         public Func<string, AudioMatch> Match { get; set; } = _ => Matched(First);
         public Func<AudioCompetition, AudioMatch>? MatchCompetition { get; set; }
+        public Func<string, BrowserMediaOwner?, AudioMatch>? MatchBrowserOwner { get; set; }
         public Func<ProcessIdentity, CancellationToken, Task<IAudioRecorder?>>? Open { get; set; }
+        public AudioOwnershipEvidence? OwnershipEvidence { get; init; }
         public int Created => Volatile.Read(ref created);
         public FakeRecorder LastRecorder => Volatile.Read(ref recorder)!;
         public FakeSource LastSource => Volatile.Read(ref activeSource)!;
 
-        public AudioMonitor CreateMonitor() => new((changed, topologyChanged) =>
+        public AudioMonitor CreateMonitor(bool collectDiagnostics = false, bool collectOwnershipEvidence = false) => new((changed, topologyChanged) =>
         {
             var source = new FakeSource(this, changed, topologyChanged);
             Volatile.Write(ref activeSource, source);
@@ -629,14 +787,16 @@ internal static class AudioMonitorChecks
             Volatile.Write(ref recorder, opened);
             Interlocked.Increment(ref created);
             return Task.FromResult<IAudioRecorder?>(opened);
-        }, Timing);
+        }, Timing, collectDiagnostics, collectOwnershipEvidence);
     }
 
     private sealed class FakeSource(Fixture owner, Action changed, Action topologyChanged) : IAudioSource
     {
         public TaskCompletionSource Disposed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public AudioObservation Inspect(string source, AudioCompetition competition, int topology, bool includeLevels, CancellationToken token)
-            => new(owner.MatchCompetition?.Invoke(competition) ?? owner.Match(source), []);
+        public AudioObservation Inspect(string source, AudioCompetition competition, int topology, bool includeLevels,
+            bool includeOwnershipEvidence, BrowserMediaOwner? browserOwner, CancellationToken token)
+            => new(owner.MatchBrowserOwner?.Invoke(source, browserOwner) ?? owner.MatchCompetition?.Invoke(competition) ?? owner.Match(source), [],
+                includeOwnershipEvidence ? owner.OwnershipEvidence : null);
         public void Changed() => changed();
         public void TopologyChanged() => topologyChanged();
         public void Dispose() => Disposed.TrySetResult();

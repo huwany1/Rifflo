@@ -335,7 +335,7 @@ try {
         $silence = Wait-Observation 'silent signal bars settle to zero' { Read-JsonSnapshot $script:diagPath } {
             param($s) $s.unixTimeMs -gt $first.unixTimeMs -and $s.visible -and $s.captureRunning -and
                 ($s.bands | Measure-Object -Maximum).Maximum -le 0.001 -and
-                ($s.renderedBarHeights | Measure-Object -Maximum).Maximum -le 2.001
+                ($s.renderedBarHeights | Measure-Object -Maximum).Maximum -le 6.001
         } 8
         Check-Switch 'low-to-silent' $start $before $silence
         Add-Assertion 'zero-valued PCM keeps capture and quiet bars' ($silence.spectrumMode -in 'Muted', 'Live') $silence

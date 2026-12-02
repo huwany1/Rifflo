@@ -41,9 +41,9 @@ public sealed record AppSettings
     public bool ShowArtist { get; init; } = true;
     public double FontSize { get; init; } = 20;
     public string TextColor { get; init; } = "#F5F7FA";
-    public string BarColor { get; init; } = "#83BAFF";
+    public string BarColor { get; init; } = "#FFFFFF";
     public double Opacity { get; init; } = 0.95;
-    public int BarCount { get; init; } = 16;
+    public int BarCount { get; init; } = 32;
     public bool SpectrumEnabled { get; init; } = true;
     [JsonConverter(typeof(LiveCaptureEnabledSettingConverter))]
     public bool LiveCaptureEnabled { get; init; } = true;
@@ -64,6 +64,8 @@ public sealed record AppSettings
     public bool BroadcastCaptureEnabled { get; init; }
     [JsonConverter(typeof(BroadcastBackgroundSettingConverter))]
     public BroadcastBackground BroadcastBackground { get; init; }
+    [JsonConverter(typeof(ObsBrowserSourceEnabledSettingConverter))]
+    public bool ObsBrowserSourceEnabled { get; init; }
     public string PreferredSource { get; init; } = "";
 
     public AppSettings Normalize() => this with

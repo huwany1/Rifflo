@@ -97,7 +97,7 @@ function Invoke-SpectrumVerification {
     Save-Evidence '02-live-frequencies.json' @{ low = $low; high = $high; lowPeak = Get-BandEvidence $low; highPeak = Get-BandEvidence $high; lowRender = $lowRender; highRender = $highRender; ui = $liveStatus }
     Add-Assertion '200 Hz and 6000 Hz tones from the same source reach the matching rendered band and reuse capture' (
         $low.captureRunning -and $high.captureRunning -and $high.captureAttemptCount -eq $low.captureAttemptCount -and
-        $high.packetCount -gt $low.packetCount -and $high.fftCount -gt $low.fftCount -and $high.renderedBarHeights.Count -eq 16 -and
+        $high.packetCount -gt $low.packetCount -and $high.fftCount -gt $low.fftCount -and $high.renderedBarHeights.Count -eq 32 -and
         $lowRender.normalizedIndex -lt 0.45 -and $highRender.normalizedIndex -gt 0.65
     ) @{ dominantBands = @((Get-BandEvidence $low).dominant, (Get-BandEvidence $high).dominant); packetCounts = @($low.packetCount, $high.packetCount); captureAttempts = @($low.captureAttemptCount, $high.captureAttemptCount) }
 
@@ -121,8 +121,8 @@ function Invoke-SpectrumVerification {
     Save-Evidence '03-manual-vertical.json' @{ samples = $manualSamples; ui = $manualStatus; settings = $saved }
     Show-SpectrumControlRegion $settings
     Save-SpectrumSettingsImage '03-manual-vertical-settings.png'
-    Add-Assertion 'manual preset animates on 16 vertical-layout bars and releases capture, FFT and retry work' (
-        (Test-RenderedPreset $manualSamples 'ManualPreset' 16) -and (Test-NoCaptureActivity $manualSamples) -and
+    Add-Assertion 'manual preset animates on 32 vertical-layout bars and releases capture, FFT and retry work' (
+        (Test-RenderedPreset $manualSamples 'ManualPreset' 32) -and (Test-NoCaptureActivity $manualSamples) -and
         (Test-LayoutAlignment $manual.overlayLayout 0) -and $manual.width -eq $high.width -and $manual.height -eq $high.height -and
         $manual.x -eq $high.x -and $manual.y -eq $high.y
     ) @{ first = $manual; last = $manualSamples[-1] }

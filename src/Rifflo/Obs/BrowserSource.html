@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rifflo OBS 浏览器源</title>
+<style>
+html, body { margin: 0; overflow: hidden; background: transparent; }
+canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+<canvas id="output" width="640" height="128"></canvas>
+<script>
+"use strict";
+const canvas = document.getElementById("output");
+const context = canvas.getContext("2d", { alpha: true, colorSpace: "srgb" });
+const image = context.createImageData(canvas.width, canvas.height);
+const rgba = image.data;
+
+// WPF supplies premultiplied BGRA. Canvas ImageData expects straight RGBA;
+// putImageData premultiplies again when it stores the pixel.
+const straight = new Uint8Array(256 * 256);
+for (let alpha = 1; alpha <= 255; alpha++) {
+    for (let channel = 0; channel <= alpha; channel++) {
+        straight[(alpha << 8) + channel] = Math.round(channel * 255 / alpha);
+    }
+}
+
+function present(frame) {
+    const bgra = new Uint8Array(frame);
+    for (let pixel = 0; pixel < bgra.length; pixel += 4) {
+        const alpha = bgra[pixel + 3];
+        const row = alpha << 8;
+        rgba[pixel] = straight[row + bgra[pixel + 2]];
+        rgba[pixel + 1] = straight[row + bgra[pixel + 1]];
+        rgba[pixel + 2] = straight[row + bgra[pixel]];
+        rgba[pixel + 3] = alpha;
+    }
+    context.putImageData(image, 0, 0);
+}
+
+let socket;
+let probe;
+let retry;
+let watchdog;
+let lastMessage;
+
+function disconnect(connection) {
+    if (socket !== connection) return;
+    socket = undefined;
+    clearInterval(watchdog);
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    connection.close();
+    retry = setTimeout(connect, 500);
+}
+
+async function connect() {
+    if (socket || probe) return;
+
+    // Check availability over HTTP to avoid Chromium's failed WebSocket handshake throttling.
+    const request = new AbortController();
+    probe = request;
+    const deadline = setTimeout(() => request.abort(), 1250);
+    let ready = false;
+    try {
+        const response = await fetch("/ready", { cache: "no-store", redirect: "error", signal: request.signal });
+        ready = response.status === 204 && response.headers.get("X-Rifflo-Obs-Ready") === "1";
+    } catch {
+        // Rifflo can be closed while a cached page is waiting.
+    } finally {
+        clearTimeout(deadline);
+    }
+    if (probe !== request) return;
+    probe = undefined;
+    if (!ready) {
+        retry = setTimeout(connect, 500);
+        return;
+    }
+
+    const connection = new WebSocket("ws://" + location.host + "/frames");
+    socket = connection;
+    connection.binaryType = "arraybuffer";
+    lastMessage = Date.now();
+    watchdog = setInterval(() => {
+        if (Date.now() - lastMessage > 4000) disconnect(connection);
+    }, 500);
+
+    connection.onopen = () => {
+        if (socket === connection) connection.send("ready");
+    };
+    connection.onmessage = ({ data }) => {
+        if (socket !== connection) return;
+        if (data instanceof ArrayBuffer && data.byteLength === rgba.length) present(data);
+        else if (data !== "ping") {
+            disconnect(connection);
+            return;
+        }
+        lastMessage = Date.now();
+        connection.send("ack");
+    };
+    connection.onclose = connection.onerror = () => disconnect(connection);
+}
+
+window.addEventListener("pagehide", () => {
+    probe?.abort();
+    probe = undefined;
+    if (socket) disconnect(socket);
+    clearTimeout(retry);
+});
+window.addEventListener("pageshow", connect);
+navigator.serviceWorker?.register("/offline.js", { updateViaCache: "none" }).catch(() => {});
+</script>
+</html>

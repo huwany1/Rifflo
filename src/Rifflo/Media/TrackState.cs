@@ -8,6 +8,8 @@ public sealed record TrackState(string Source, string Title, string Artist, Play
 
     public bool AudioEligible { get; init; } = true;
     internal AudioCompetition AudioCompetition { get; init; } = AudioCompetition.Empty;
+    internal BrowserMediaOwner? BrowserOwner { get; init; }
+    internal string? BrowserOwnerProbeStatus { get; init; }
     internal long CaptionRevision { get; init; }
     internal long SessionId { get; init; }
     internal bool IsTransition { get; init; }
@@ -100,6 +102,12 @@ internal static class MediaSelection
 
     private static bool MayCompete(MediaCandidate candidate, MediaCandidate selected) =>
         candidate.Id != selected.Id && candidate.State is PlayState.Playing or PlayState.Changing or PlayState.None;
+
+    internal static bool TryReadNowPlayingSource(int result, string? raw, out string source)
+    {
+        source = result == 0 ? raw?.Trim() ?? "" : "";
+        return source.Length != 0;
+    }
 
     public static bool SourceEquals(string left, string right) =>
         string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
