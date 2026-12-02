@@ -50,6 +50,57 @@ internal static class AudioAuditChecks
         processes[launcher.Id] = processes[launcher.Id] with { WindowAppIds = ["MSEdge.OtherApp"] };
         Require(AudioSourceMatcher.Match("MSEdge", processes, audio, browserOwner: owner) is
             { State: MatchState.Ambiguous, Process: null }, "A linked Edge owner does not also own a separately identified branch.");
+
+        var audibleHelper = launcher with { ImagePath = edgeImage, WindowAppIds = ["msedge.profile"], SnapshotName = "msedge.exe" };
+        ActiveAudioSession[] helperAudio = [new(audibleHelper.Id, false, "output")];
+        processes[launcher.Id] = audibleHelper;
+        Require(AudioSourceMatcher.Match("MSEdge", processes, helperAudio, browserOwner: owner).Process == edge,
+            "A verified generic Edge owner must include an audio process with the same unique window alias.");
+        Require(AudioSourceMatcher.Match("msedge.exe", processes, helperAudio).Process == edge,
+            "Executable selection must include a verified audio process with the same unique window alias.");
+
+        processes[launcher.Id] = audibleHelper with { WindowAppIds = ["MSEdge.OtherApp"] };
+        Require(EdgeAudio().State == MatchState.Ambiguous && ExecutableAudio().State == MatchState.Ambiguous,
+            "An audible helper with a different window alias must remain ambiguous.");
+        processes[launcher.Id] = audibleHelper with { WindowAppIds = ["MSEdge.Profile", "MSEdge.OtherApp"] };
+        Require(EdgeAudio().State == MatchState.Ambiguous && ExecutableAudio().State == MatchState.Ambiguous,
+            "A shared alias cannot resolve an audio process with multiple aliases.");
+        processes[launcher.Id] = audibleHelper with { AppId = "Test.Family!OtherPlayer" };
+        Require(EdgeAudio().State == MatchState.Ambiguous && ExecutableAudio().State == MatchState.Ambiguous,
+            "A shared window alias cannot override a conflicting packaged app identity of the audio process.");
+        processes[launcher.Id] = audibleHelper with { CreatedAt = 0, ImagePath = "" };
+        Require(EdgeAudio().Reason == MatchReason.UnverifiedProcessTree && ExecutableAudio().Reason == MatchReason.UnverifiedProcessTree,
+            "A shared alias cannot establish an unverified audio process's ancestry.");
+
+        processes[launcher.Id] = audibleHelper;
+        processes[13] = edge with { Id = 13, CreatedAt = 105, WindowAppIds = ["MSEdge.OtherApp"] };
+        Require(ExecutableAudio().Reason == MatchReason.MultipleInstances &&
+            AudioSourceMatcher.Match("MSEdge", processes, helperAudio).Reason == MatchReason.UnresolvedBrowserInstance,
+            "A shared alias cannot bind an executable or an unowned generic Edge session to one of several roots.");
+
+        AudioMatch EdgeAudio() => AudioSourceMatcher.Match("MSEdge", processes, helperAudio, browserOwner: owner);
+        AudioMatch ExecutableAudio() => AudioSourceMatcher.Match("msedge.exe", processes, helperAudio);
+    }
+
+    public static void ExecutableIdentityWithPunctuation()
+    {
+        const string packageAppId = "Test.Family!Player";
+        var player = new ProcessIdentity(10, 0, 100, @"C:\Test!Apps\Player.exe", "Test.Family", packageAppId, []);
+        var processes = new Dictionary<uint, ProcessIdentity> { [player.Id] = player };
+        ActiveAudioSession[] sessions = [new(player.Id, false, "output")];
+
+        Require(AudioSourceMatcher.Match("Player.exe", processes, sessions).Process == player,
+            "The verified executable name must identify the process independently of its package registration.");
+        Require(AudioSourceMatcher.Match(player.ImagePath, processes, sessions) is
+            { State: MatchState.Matched, Basis: MatchBasis.Executable },
+            "A full executable path with an exclamation mark must still match as a path.");
+        Require(AudioSourceMatcher.Match(packageAppId, processes, sessions) is
+            { State: MatchState.Matched, Basis: MatchBasis.ExactIdentity },
+            "A matching packaged app ID must still select the process.");
+
+        processes[player.Id] = player with { AppId = "Test.Family!OtherPlayer", WindowAppIds = [packageAppId] };
+        Require(AudioSourceMatcher.Match(packageAppId, processes, sessions).Reason == MatchReason.ConflictingIdentity,
+            "A conflicting packaged app ID cannot be overridden by the same window alias.");
     }
 
     public static void ProcessGenerationDuringClockRollback()

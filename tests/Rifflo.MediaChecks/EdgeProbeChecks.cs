@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Threading.Channels;
 using Rifflo.Media;
 using Windows.Foundation;
+using Manager = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager;
+using PlaybackStatus = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus;
 using Properties = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties;
 using Session = Windows.Media.Control.GlobalSystemMediaTransportControlsSession;
 
@@ -146,7 +148,7 @@ internal static class EdgeProbeChecks
         Require(owners.All(id => id is 101 or 303), "A private result from before the public playback failure must remain invalid after recovery.");
     }
 
-    public static async Task RejectInconsistentEvidence()
+    public static async Task RejectInconsistentEvidence(bool privateReadDeclined)
     {
         using var provider = new Provider();
         var edge = new Session(EdgeTitle, EdgeSource);
@@ -162,14 +164,20 @@ internal static class EdgeProbeChecks
         var ambiguous = await provider.NextCall();
         // The second wrapper appears after the probe starts and before its result is applied.
         fixture.SessionManager.GetSessionList = () => [edge, competingEdge];
-        ambiguous.Complete(202);
-        await fixture.WaitFor(state => state.BrowserOwnerProbeStatus == "PublicEdgeSelectionChanged" && state.BrowserOwner is null);
-        Require(!owner.IsCurrent, "An ambiguous public selection must revoke existing owner references.");
+        if (privateReadDeclined)
+            ambiguous.Reject("NowPlayingMetadataUnavailable");
+        else
+            ambiguous.Complete(202);
+        string rejection = privateReadDeclined ? "NowPlayingMetadataUnavailable" : "PublicEdgeSelectionChanged";
+        await fixture.WaitFor(state => state.BrowserOwnerProbeStatus == rejection && state.BrowserOwner is null);
+        Require(!owner.IsCurrent && !fixture.State.AudioEligible,
+            "A duplicate public registration must revoke existing ownership and block process fallback before the list notification.");
 
         fixture.SessionManager.GetSessionList = null;
         var mismatch = await provider.NextCall();
         mismatch.Complete(202, "Mismatched track");
         await fixture.WaitFor(state => state.BrowserOwnerProbeStatus == "PublicEdgeMetadataDiffers" && state.BrowserOwner is null);
+        Require(fixture.State.AudioEligible, "A fresh unique public session restores process fallback.");
 
         var valid = await provider.NextCall();
         valid.Complete(303);
@@ -239,6 +247,147 @@ internal static class EdgeProbeChecks
         finally { WindowsNowPlayingEdge.ReadProvider = null; }
     }
 
+    public static async Task ReconnectAfterPublicManagerReadFails(bool readSessions)
+    {
+        using var provider = new Provider();
+        var edge = new Session(EdgeTitle, EdgeSource);
+        await using var fixture = new Fixture(edge);
+        var owners = ObserveOwners(fixture);
+        await fixture.Start();
+        var initial = await provider.NextCall();
+        initial.Complete(101);
+        await fixture.WaitFor(state => state.BrowserOwner is { IsCurrent: true });
+        var owner = fixture.State.BrowserOwner!;
+        var retry = await provider.NextCall();
+
+        var replacement = new Session("Recovered track", "Replacement.Player");
+        var replacementManager = new Manager { Current = replacement, Sessions = [replacement] };
+        var reconnect = new Operation<Manager>();
+        fixture.SessionManager.Request = () => reconnect;
+        if (readSessions)
+            fixture.SessionManager.GetSessionList = () => throw new InvalidOperationException("Session list unavailable");
+        else
+            fixture.SessionManager.GetCurrent = () => throw new InvalidOperationException("Current session unavailable");
+        retry.Complete(202);
+
+        try
+        {
+            await reconnect.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+            Require(fixture.State is { SessionId: 0, State: PlayState.None, Title.Length: 0, AudioEligible: false } &&
+                fixture.Monitor.Sources.Count == 0 && fixture.SessionManager.SubscriptionCount == 0 && edge.SubscriptionCount == 0,
+                "The old selection, sources and subscriptions must be cleared before reconnecting.");
+            Require(!owner.IsCurrent && owners.All(id => id == 101), "The disconnected manager must not authorize later probe results.");
+        }
+        finally { reconnect.Complete(replacementManager); }
+
+        await fixture.WaitFor(state => state is { Title: "Recovered track", AudioEligible: true });
+        Require(fixture.Monitor.Sources.SequenceEqual(["Replacement.Player"]) &&
+            replacementManager.SubscriptionCount == 2 && replacement.SubscriptionCount == 2,
+            "Reconnect must restore the sources and register the new session.");
+    }
+
+    public static async Task VerifyProjectedPublicCurrentPlayback()
+    {
+        using var provider = new Provider();
+        var edge = new Session(EdgeTitle, EdgeSource);
+        await using var fixture = new Fixture(edge);
+        var owners = ObserveOwners(fixture);
+        await fixture.Start();
+        var initial = await provider.NextCall();
+        initial.Complete(101);
+        await fixture.WaitFor(state => state.BrowserOwner is { IsCurrent: true });
+        var oldOwner = fixture.State.BrowserOwner!;
+
+        var retry = await provider.NextCall();
+        // Windows can return its current session through a different wrapper before
+        // its current-session change notification reaches the worker.
+        var closed = new Session(EdgeTitle, EdgeSource) { Status = PlaybackStatus.Closed };
+        fixture.SessionManager.Current = closed;
+        retry.Complete(202);
+        await fixture.WaitFor(state => state is { BrowserOwner: null, BrowserOwnerProbeStatus: "PublicEdgeSelectionChanged" });
+        Require(!oldOwner.IsCurrent && !fixture.State.AudioEligible && owners.All(id => id == 101),
+            "A closed current session sharing the selected source must revoke ownership and block process fallback.");
+
+        fixture.SessionManager.ChangeCurrent(closed);
+        await fixture.WaitFor(state => state.BrowserOwnerProbeStatus == "PublicEdgeSessionNotCurrent" && !state.AudioEligible);
+        fixture.SessionManager.ChangeCurrent(new Session("Different track", "Different.Player"));
+        await fixture.WaitFor(state => state is { BrowserOwner: null, AudioEligible: true });
+        fixture.SessionManager.ChangeCurrent(closed);
+        await fixture.WaitFor(state => !state.AudioEligible);
+        fixture.SessionManager.ChangeCurrent(new Session(EdgeTitle, EdgeSource));
+        var recovered = await provider.NextCall();
+        recovered.Complete(303);
+        await fixture.WaitFor(state => state.BrowserOwner is { ProcessId: 303, IsCurrent: true });
+        var unreadable = await provider.NextCall();
+        fixture.SessionManager.ChangeCurrent(new Session(EdgeTitle, EdgeSource)
+        {
+            ReadPlayback = () => throw new InvalidOperationException("Projected current state unavailable")
+        });
+        unreadable.Complete(404);
+        await fixture.WaitFor(state => state is { BrowserOwner: null, BrowserOwnerProbeStatus: "PublicEdgeSelectionChanged" });
+        Require(fixture.State.AudioEligible, "An unreadable projection without a known contradiction may still use single-tree fallback.");
+        Require(owners.All(id => id is 101 or 303), "A playing current session with the same unique source supports the usual attribution.");
+    }
+
+    public static async Task RecoverPlaybackReadWithoutNotification()
+    {
+        using var provider = new Provider();
+        var edge = new Session(EdgeTitle, EdgeSource);
+        await using var fixture = new Fixture(edge);
+        var owners = ObserveOwners(fixture);
+        await fixture.Start();
+        var initial = await provider.NextCall();
+        initial.Complete(101);
+        await fixture.WaitFor(state => state.BrowserOwner is { IsCurrent: true });
+        var owner = fixture.State.BrowserOwner!;
+
+        var pending = await provider.NextCall();
+        int playbackAvailable = 0;
+        edge.ReadPlayback = () => Volatile.Read(ref playbackAvailable) != 0
+            ? new(PlaybackStatus.Playing)
+            : throw new InvalidOperationException("Public playback unavailable");
+        pending.Complete(202);
+        await fixture.WaitFor(state => state.BrowserOwner is null);
+        Require(!owner.IsCurrent && !fixture.State.AudioEligible,
+            "A failed status read in the periodic check must block process fallback without a playback notification.");
+
+        Volatile.Write(ref playbackAvailable, 1);
+        var recovered = await provider.NextCall();
+        recovered.Complete(303);
+        await fixture.WaitFor(state => state is { AudioEligible: true, BrowserOwner: { ProcessId: 303, IsCurrent: true } });
+        var paused = await provider.NextCall();
+        edge.Status = PlaybackStatus.Paused;
+        edge.ReadPlayback = null;
+        paused.Complete(404);
+        await fixture.WaitFor(state => state is { State: PlayState.Paused, IsTransition: false, BrowserOwner: null, AudioEligible: false });
+        Require(owners.All(id => id is 101 or 303),
+            "Recovery must ignore the probe from before the read failure, and a newly observed pause cannot renew ownership.");
+    }
+
+    public static async Task RecoverUniquePublicListWhenNotCurrent()
+    {
+        using var provider = new Provider();
+        var edge = new Session(EdgeTitle, EdgeSource);
+        var duplicate = new Session("Second Edge track", EdgeSource);
+        await using var fixture = new Fixture(edge);
+        await fixture.Start();
+        var initial = await provider.NextCall();
+        initial.Complete(101);
+        await fixture.WaitFor(state => state.BrowserOwner is { IsCurrent: true });
+
+        var retry = await provider.NextCall();
+        fixture.SessionManager.GetSessionList = () => [edge, duplicate];
+        retry.Complete(202);
+        await fixture.WaitFor(state => !state.AudioEligible);
+
+        fixture.SessionManager.ChangeCurrent(new Session("Different track", "Different.Player"));
+        await fixture.WaitFor(state => state.BrowserOwnerProbeStatus == "PublicEdgeSessionNotCurrent");
+        Require(!fixture.State.AudioEligible, "Changing the current app does not make the duplicate registrations unambiguous.");
+        fixture.SessionManager.GetSessionList = null;
+        await fixture.WaitFor(state => state is { AudioEligible: true, BrowserOwner: null });
+        Require(provider.Count == 2, "Checking for a unique public session must not restart private probes for a noncurrent app.");
+    }
+
     private static ConcurrentQueue<uint> ObserveOwners(Fixture fixture)
     {
         var owners = new ConcurrentQueue<uint>();
@@ -280,7 +429,7 @@ internal static class EdgeProbeChecks
             var call = new Call(probe, Stopwatch.GetTimestamp());
             Interlocked.Increment(ref count);
             calls.Writer.TryWrite(call);
-            return (call.Result.Task.WaitAsync(token).GetAwaiter().GetResult(), "NowPlayingOwnerVerified");
+            return call.Result.Task.WaitAsync(token).GetAwaiter().GetResult();
         }
 
         public void Dispose()
@@ -293,9 +442,11 @@ internal static class EdgeProbeChecks
 
     private sealed record Call(WindowsNowPlayingEdge Probe, long StartedAt)
     {
-        public TaskCompletionSource<EdgeNowPlaying> Result { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<(EdgeNowPlaying?, string)> Result { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public void Complete(uint processId, string title = EdgeTitle) =>
-            Result.SetResult(new(title, "", processId, processId, 1, @"C:\Edge\msedge.exe"));
+            Result.SetResult((new(title, "", processId, processId, 1, @"C:\Edge\msedge.exe"), "NowPlayingOwnerVerified"));
+
+        public void Reject(string status) => Result.SetResult((null, status));
     }
 }

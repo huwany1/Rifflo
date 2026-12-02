@@ -14,6 +14,7 @@ internal sealed record CaptionDrawing(DrawingGroup Drawing, double Width, double
     private const double SeparatorPadding = 6;
     private const int RightToLeftParagraph = 1;
     private static readonly FontFamily Family = new("Segoe UI");
+    internal bool RightToLeft { get; init; }
 
     public static CaptionDrawing Create(string title, string artist, double fontSize, Brush color, double pixelsPerDip,
         TextFormattingMode formattingMode = TextFormattingMode.Display)
@@ -25,15 +26,25 @@ internal sealed record CaptionDrawing(DrawingGroup Drawing, double Width, double
         var ascent = 0.0;
         var descent = 0.0;
 
-        if (title.Length > 0)
-            AddField(title, FontWeights.SemiBold, color);
-
-        if (artist.Length > 0)
+        var titleRightToLeft = IsRightToLeft(title);
+        var artistRightToLeft = IsRightToLeft(artist);
+        // The title determines the reading order of the caption, but either field can have its own text direction.
+        if (titleRightToLeft && artist.Length > 0)
         {
-            advance += SeparatorPadding;
-            AddField("·", FontWeights.Normal, WithOpacity(color, 0.78));
-            advance += SeparatorPadding;
-            AddField(artist, FontWeights.Normal, WithOpacity(color, 0.85));
+            AddArtist();
+            AddSeparator();
+            AddTitle();
+        }
+        else
+        {
+            if (title.Length > 0)
+                AddTitle();
+            if (artist.Length > 0)
+            {
+                if (title.Length > 0)
+                    AddSeparator();
+                AddArtist();
+            }
         }
 
         var drawing = new DrawingGroup();
@@ -43,12 +54,24 @@ internal sealed record CaptionDrawing(DrawingGroup Drawing, double Width, double
                 context.DrawText(text, new Point(x - left, ascent - text.Baseline));
         }
         drawing.Freeze();
-        return new CaptionDrawing(drawing, Math.Max(right, advance) - left, ascent + descent);
+        return new CaptionDrawing(drawing, Math.Max(right, advance) - left, ascent + descent)
+        {
+            RightToLeft = title.Length > 0 ? titleRightToLeft : artistRightToLeft
+        };
 
-        void AddField(string value, FontWeight weight, Brush foreground)
+        void AddTitle() => AddField(title, FontWeights.SemiBold, color, titleRightToLeft);
+        void AddArtist() => AddField(artist, FontWeights.Normal, WithOpacity(color, 0.85), artistRightToLeft);
+
+        void AddSeparator()
+        {
+            advance += SeparatorPadding;
+            AddField("·", FontWeights.Normal, WithOpacity(color, 0.78), rightToLeft: false);
+            advance += SeparatorPadding;
+        }
+
+        void AddField(string value, FontWeight weight, Brush foreground, bool rightToLeft)
         {
             var typeface = new Typeface(Family, FontStyles.Normal, weight, FontStretches.Normal);
-            var rightToLeft = GetBaseDirection(value, value.Length) == RightToLeftParagraph;
             var direction = rightToLeft ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
             var firstRun = runs.Count;
             var fieldWidth = 0.0;
@@ -83,6 +106,9 @@ internal sealed record CaptionDrawing(DrawingGroup Drawing, double Width, double
         }
     }
 
+    private static bool IsRightToLeft(string text) =>
+        text.Length > 0 && GetBaseDirection(text, text.Length) == RightToLeftParagraph;
+
     // Windows ICU supplies the first strong Unicode direction, including supplementary characters.
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("icu.dll", EntryPoint = "ubidi_getBaseDirection", ExactSpelling = true, CharSet = CharSet.Unicode)]
@@ -105,7 +131,7 @@ internal sealed record CaptionDrawing(DrawingGroup Drawing, double Width, double
         };
         drawing.Children.Add(Drawing);
         drawing.Freeze();
-        return new CaptionDrawing(drawing, width, height);
+        return this with { Drawing = drawing, Width = width, Height = height };
     }
 
     private static int GetChunkLength(ReadOnlySpan<char> value, out bool replace)

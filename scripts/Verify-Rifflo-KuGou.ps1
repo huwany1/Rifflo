@@ -13,7 +13,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Rifflo.Verification.Helpers.ps1')
 
-$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $script:exe = Join-Path (Resolve-VerificationFilePath $PublishDirectory) 'Rifflo.exe'
 $shellElevated = Test-VerificationShellElevated
 $executionLevel = if ($Phase -eq 'Start') { Assert-RiffloLaunchShell $script:exe }

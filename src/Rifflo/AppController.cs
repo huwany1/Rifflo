@@ -33,8 +33,8 @@ internal sealed class AppController : IDisposable
     private readonly DispatcherTimer _save;
     private readonly DispatcherTimer _broadcastRetry;
     private readonly DispatcherTimer? _diagnosticTimer;
-    private readonly DiagnosticWriter? _diagnostics = DiagnosticWriter.FromEnvironment();
-    private readonly PlaybackEventTrace? _eventTrace = PlaybackEventTrace.FromEnvironment();
+    private readonly DiagnosticWriter? _diagnostics;
+    private readonly PlaybackEventTrace? _eventTrace;
     private AppSettings _settings;
     private SettingsWindow? _settingsWindow;
     private BroadcastWindow? _broadcast;
@@ -70,10 +70,13 @@ internal sealed class AppController : IDisposable
     private bool _shutdownFinished;
     private Task? _stoppingWorkers;
 
-    public AppController(App application, string trayName, string? testMediaPrefix, SettingsStore store, AppSettings settings)
+    public AppController(App application, string trayName, string? testMediaPrefix, SettingsStore store, AppSettings settings,
+        DiagnosticWriter? diagnostics, PlaybackEventTrace? eventTrace)
     {
         _application = application;
         _store = store;
+        _diagnostics = diagnostics;
+        _eventTrace = eventTrace;
         _media = new MediaMonitor { TestSourcePrefix = testMediaPrefix };
         _audio = new AudioMonitor(collectDiagnostics: _diagnostics is not null || _eventTrace is not null,
             collectOwnershipEvidence: _diagnostics is not null);

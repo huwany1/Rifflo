@@ -18,9 +18,16 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if (!$Preflight -and !$DesktopPixelsOnly -and $DesktopChecksOnly -and $SkipDesktopChecks) {
+    throw '-DesktopChecksOnly cannot be combined with -SkipDesktopChecks.'
+}
+$pixelScenarios = @($Scenarios | Where-Object { $_ -in 'static', 'live', 'preset', 'marquee' })
+if (!$Preflight -and $DesktopPixelsOnly -and $pixelScenarios.Count -eq 0) {
+    throw '-DesktopPixelsOnly requires at least one of the static, live, preset or marquee scenarios.'
+}
 . (Join-Path $PSScriptRoot 'Rifflo.Verification.Helpers.ps1')
 
-$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $script:exe = Join-Path (Resolve-VerificationFilePath $PublishDirectory) 'Rifflo.exe'
 $null = Assert-RiffloLaunchShell $script:exe
 if (!$EvidenceDirectory) {
@@ -147,7 +154,9 @@ function Start-AnimationPlayback([string]$Title) {
 function Stop-AnimationPlayback {
     if ($null -ne $script:player -and !$script:player.process.HasExited) {
         Set-Playback $script:player 'Rifflo' 'dynamic.wav' 'exit' -NoWait
-        if (!$script:player.process.WaitForExit(5000)) { throw 'The playback fixture did not exit on request.' }
+        if (!$script:player.process.WaitForExit(5000) -or $script:player.process.ExitCode -ne 0) {
+            throw 'The playback fixture did not exit normally on request.'
+        }
     }
     $script:player = $null
     Wait-Diagnostics 'no accepted media session' { param($s) !$s.title -and !$s.visible -and !$s.preview } | Out-Null
@@ -965,14 +974,14 @@ try {
             throw 'The published build does not provide the geometry tracing contract.'
         }
         if ($initial.stopwatchFrequency -ne $script:clockFrequency) { throw 'The local and published monotonic clocks use different frequencies.' }
+        $rates = if ($RateOrder) { $RateOrder } elseif ($ReverseOrder) { @(60,30) } else { @(30,60) }
         if ($DesktopPixelsOnly) {
             if ($DesktopCaptureMethod -ne 'GDI') {
                 Add-Type -Path (Join-Path $PSScriptRoot 'Rifflo.Verification.DesktopDuplication.cs')
             }
-            $pixelRates = if ($RateOrder) { $RateOrder } else { @(30,60) }
-            $pixelResults = @(foreach ($scene in $Scenarios | Where-Object { $_ -in 'static','live','preset','marquee' }) {
+            $pixelResults = @(foreach ($scene in $pixelScenarios) {
                 Set-AnimationScenario $scene
-                foreach ($rate in $pixelRates) {
+                foreach ($rate in $rates) {
                     Set-TrayAnimationRate $rate | Out-Null
                     Measure-DesktopPixels $scene $rate
                 }
@@ -982,7 +991,6 @@ try {
             if (!$SkipDesktopChecks) { Test-DesktopAnimation }
         }
         if (!$DesktopChecksOnly -and !$DesktopPixelsOnly) {
-            $rates = if ($RateOrder) { $RateOrder } elseif ($ReverseOrder) { @(60,30) } else { @(30,60) }
             foreach ($scene in $Scenarios) {
                 Set-AnimationScenario $scene
                 foreach ($rate in $rates) {

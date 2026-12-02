@@ -20,7 +20,7 @@ if ($IsolateBroadcastExecutable -and $Mode -ne 'Broadcast') {
     throw '-IsolateBroadcastExecutable requires -Mode Broadcast.'
 }
 if ($Mode -eq 'EdgeSharedTree') {
-    $arguments = @{ PublishDirectory = $PublishDirectory }
+    $arguments = @{ PublishDirectory = $PublishDirectory; KeepTemporaryFiles = $KeepTemporaryFiles }
     if ($EvidenceDirectory) { $arguments.EvidenceDirectory = $EvidenceDirectory }
     & (Join-Path $PSScriptRoot 'Verify-Rifflo-EdgeSharedTree.ps1') @arguments
     exit $LASTEXITCODE
@@ -32,7 +32,7 @@ if ($Mode -in 'UI', 'Broadcast') { . (Join-Path $PSScriptRoot 'Rifflo.Verificati
 if ($Mode -eq 'Spectrum') { . (Join-Path $PSScriptRoot 'Rifflo.Verification.Spectrum.ps1') }
 if ($Mode -eq 'Broadcast') { . (Join-Path $PSScriptRoot 'Rifflo.Verification.Broadcast.ps1') }
 
-$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $script:publishedExe = Join-Path (Resolve-VerificationFilePath $PublishDirectory) 'Rifflo.exe'
 if ($Mode -ne 'Fixtures') { $null = Assert-RiffloLaunchShell $script:publishedExe }
 if ($Mode -eq 'Broadcast' -and !(Test-VerificationShellElevated)) {
@@ -652,9 +652,12 @@ function Invoke-DesktopVerification {
     $secondary = Start-Rifflo
     $settings = Get-ProductWindowRoot
     $preview = Wait-Diagnostics 'independent settings preview while idle' { param($s) !$s.visible -and $s.preview -and !$s.capturing }
-    $oneInstance = $secondary.WaitForExit(5000) -and !$script:rifflo.HasExited -and $null -ne (Find-RiffloWindow $script:rifflo 'Rifflo 外观预览')
+    $secondaryExited = $secondary.WaitForExit(5000)
+    $secondaryExitCode = if ($secondaryExited) { $secondary.ExitCode }
+    $oneInstance = $secondaryExited -and $secondaryExitCode -eq 0 -and !$script:rifflo.HasExited -and
+        $null -ne (Find-RiffloWindow $script:rifflo 'Rifflo 外观预览')
     Add-Assertion 'a second launch through the direct profile path activates the existing settings and preview' $oneInstance `
-        @{ firstPid = $script:rifflo.Id; secondPid = $secondary.Id; preview = $preview.preview }
+        @{ firstPid = $script:rifflo.Id; secondPid = $secondary.Id; secondExitCode = $secondaryExitCode; preview = $preview.preview }
     $settingsWindow = Find-RiffloWindow $script:rifflo 'Rifflo 设置'
     $b = $settingsWindow.Bounds
     Save-ScreenCrop 'settings.png' $b.Left $b.Top ($b.Right - $b.Left) ($b.Bottom - $b.Top)

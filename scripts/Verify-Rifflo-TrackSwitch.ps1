@@ -14,7 +14,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Rifflo.Verification.Helpers.ps1')
 
-$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $script:exe = Join-Path (Resolve-VerificationFilePath $PublishDirectory) 'Rifflo.exe'
 $null = Assert-RiffloLaunchShell $script:exe
 $EvidenceDirectory = Resolve-VerificationFilePath $EvidenceDirectory
@@ -273,7 +273,7 @@ function Invoke-HandoffBoundary([object]$Player) {
         ($selected.source -ceq $other.aumid -and $selected.captureAttemptCount -gt $before.captureAttemptCount) `
         @{ oldCapture = $before.audioMatch; newCapture = $selected.audioMatch }
     Set-Playback $other 'Other active player' 'switch-low.wav' 'exit' -NoWait
-    if (!$other.process.WaitForExit(3500)) { throw 'Handoff player did not exit.' }
+    if (!$other.process.WaitForExit(3500) -or $other.process.ExitCode -ne 0) { throw 'Handoff player did not exit normally.' }
 }
 
 function Invoke-ManualControls([object]$Player) {

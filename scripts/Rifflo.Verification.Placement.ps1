@@ -275,7 +275,9 @@ function Invoke-PlacementVerification([switch]$CrossMonitor) {
 
     $saved = Wait-SavedPlacement $moved
     Invoke-RiffloTray '退出'
-    if (!$script:rifflo.WaitForExit(7000)) { throw 'Published application did not exit via the tray after a drag.' }
+    if (!$script:rifflo.WaitForExit(7000) -or $script:rifflo.ExitCode -ne 0) {
+        throw 'Published application did not exit normally via the tray after a drag.'
+    }
     Remove-Item -LiteralPath $script:diagPath -ErrorAction SilentlyContinue
     $script:rifflo = Start-Rifflo
     $restored = Wait-Diagnostics 'fresh process restores the last released position' {

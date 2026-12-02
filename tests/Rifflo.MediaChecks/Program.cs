@@ -11,6 +11,11 @@ using PlaybackStatus = Windows.Media.Control.GlobalSystemMediaTransportControlsS
 var tests = new (string Name, Func<Task> Check)[]
 {
     ("A replacement wrapper can cancel metadata while the old wrapper is blocked", CheckReplacementMetadataCancellation),
+    ("Edge ownership revalidation reconnects after the public session list read fails", () => EdgeProbeChecks.ReconnectAfterPublicManagerReadFails(readSessions: true)),
+    ("Edge ownership revalidation reconnects after the public current session read fails", () => EdgeProbeChecks.ReconnectAfterPublicManagerReadFails(readSessions: false)),
+    ("Edge ownership checks playback on a separately projected current session", EdgeProbeChecks.VerifyProjectedPublicCurrentPlayback),
+    ("Edge ownership revalidation recovers a failed playback read without a playback notification", EdgeProbeChecks.RecoverPlaybackReadWithoutNotification),
+    ("An Edge list conflict can clear while a different app is current", EdgeProbeChecks.RecoverUniquePublicListWhenNotCurrent),
     ("A session list change restores a missed playback subscription and state", () => CheckSessionSubscriptionRecovery(missedPlayback: true)),
     ("A session list change restores a missed properties subscription and caption", () => CheckSessionSubscriptionRecovery(missedPlayback: false)),
     ("An unchanged session list can recover a missed playback subscription", () => SessionRecoveryChecks.RecoverSubscriptionWithoutSessionChange(missedPlayback: true)),
@@ -64,7 +69,8 @@ var tests = new (string Name, Func<Task> Check)[]
     ("Two blocked Edge probes share capacity across selections and release it only on return", EdgeProbeChecks.BoundCallsAcrossSelections),
     ("A slow Edge probe can warm its slot without publishing expired ownership", EdgeProbeChecks.RetryAfterExpiredEvidence),
     ("An expired Edge owner cannot cancel its fresh renewal or survive a public playback failure", EdgeProbeChecks.RenewAndRevokeOwnership),
-    ("Public ambiguity and caption mismatches revoke Edge ownership until consistent evidence returns", EdgeProbeChecks.RejectInconsistentEvidence)
+    ("Public ambiguity and caption mismatches revoke Edge ownership until consistent evidence returns", () => EdgeProbeChecks.RejectInconsistentEvidence(privateReadDeclined: false)),
+    ("A declined private Edge result still checks for public ambiguity", () => EdgeProbeChecks.RejectInconsistentEvidence(privateReadDeclined: true))
 };
 int failed = 0;
 foreach (var (name, check) in tests)

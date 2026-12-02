@@ -342,7 +342,7 @@ function Test-BroadcastPlayback([object]$Player, [object]$Desktop, [object]$Outp
         param($s) $s.title -eq 'Exit test' -and $s.broadcastPlayback -eq 'Playing'
     } | Out-Null
     Set-Playback $Player '' 'dynamic.wav' -State 'exit' -NoWait
-    if (!$Player.process.WaitForExit(7000)) { throw 'The playback fixture did not exit.' }
+    if (!$Player.process.WaitForExit(7000) -or $Player.process.ExitCode -ne 0) { throw 'The playback fixture did not exit normally.' }
     Wait-Diagnostics 'removing the media session brings the output back to Waiting' {
         param($s) $s.broadcastPlayback -eq 'Waiting' -and !$s.visible -and !$s.capturing -and
             !$s.title -and $s.broadcastWindowHandle -eq $Output.Hwnd
@@ -355,6 +355,7 @@ function Test-BroadcastPlayback([object]$Player, [object]$Desktop, [object]$Outp
 function Stop-BroadcastInstance {
     Invoke-RiffloTray '退出'
     if (!$script:rifflo.WaitForExit(7000)) { throw 'The test process did not exit through its tray menu.' }
+    if ($script:rifflo.ExitCode -ne 0) { throw "The test process failed with exit code $($script:rifflo.ExitCode)." }
     Remove-Item -LiteralPath $script:diagPath -ErrorAction SilentlyContinue
 }
 

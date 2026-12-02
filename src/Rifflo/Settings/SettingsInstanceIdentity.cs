@@ -14,7 +14,6 @@ internal static class SettingsInstanceIdentity
     private const uint CaseSensitiveDirectory = 1;
     private const int FileNotFound = 2;
     private const int PathNotFound = 3;
-    private const int MaxLegacyPath = 260;
 
     internal static (string Name, string TrayName) Get(string path, string defaultPath)
     {
@@ -29,7 +28,7 @@ internal static class SettingsInstanceIdentity
         return (DefaultName + "." + hash, $"Rifflo ({hash[..8]})");
     }
 
-    private static string ResolveIdentityPath(string path)
+    internal static string ResolveIdentityPath(string path)
     {
         if (OperatingSystem.IsWindows() && !Path.EndsInDirectorySeparator(path))
         {
@@ -99,25 +98,15 @@ internal static class SettingsInstanceIdentity
     }
 
     private static SafeFileHandle OpenDirectory(ReadOnlySpan<char> directory) =>
-        CreateFile(NativePath(directory), 0, FileShare.ReadWrite | FileShare.Delete, 0, FileMode.Open, BackupSemantics, 0);
+        CreateFile(SettingsStore.DirectoryAccessPath(directory.ToString()), 0, FileShare.ReadWrite | FileShare.Delete, 0, FileMode.Open, BackupSemantics, 0);
 
     private static bool UsesCaseSensitiveNames(SafeFileHandle directory) =>
         GetFileInformationByHandleEx(directory, FileCaseSensitiveInfo, out var flags, sizeof(uint)) &&
         (flags & CaseSensitiveDirectory) != 0;
 
-    private static string NativePath(ReadOnlySpan<char> directory)
-    {
-        var path = directory.ToString();
-        if (path.Length < MaxLegacyPath || path.StartsWith(@"\\?\", StringComparison.Ordinal) ||
-            path.StartsWith(@"\\.\", StringComparison.Ordinal))
-            return path;
-
-        return path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..] : @"\\?\" + path;
-    }
-
     private static string? GetFinalDirectory(SafeFileHandle handle)
     {
-        var buffer = new StringBuilder(MaxLegacyPath);
+        var buffer = new StringBuilder(SettingsStore.MaxLegacyWindowsPath);
         var length = GetFinalPathNameByHandle(handle, buffer, (uint)buffer.Capacity, 0);
         if (length >= buffer.Capacity)
         {

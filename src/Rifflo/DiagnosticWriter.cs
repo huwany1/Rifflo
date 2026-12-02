@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text.Json;
+using Rifflo.Settings;
 
 namespace Rifflo;
 
@@ -27,17 +28,12 @@ internal sealed class DiagnosticWriter(string path)
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
     }
 
-    public static DiagnosticWriter? FromEnvironment()
+    public static DiagnosticWriter? Create(string path)
     {
-        var path = Environment.GetEnvironmentVariable("RIFFLO_DIAGNOSTICS");
-        if (string.IsNullOrWhiteSpace(path))
-            return null;
-
         try
         {
-            var fullPath = Path.GetFullPath(path);
-            Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
-            return new DiagnosticWriter(fullPath);
+            Directory.CreateDirectory(SettingsStore.DirectoryAccessPath(Path.GetDirectoryName(path)!));
+            return new DiagnosticWriter(path);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
         {

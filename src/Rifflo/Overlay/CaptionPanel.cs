@@ -215,10 +215,10 @@ internal sealed class CaptionPanel : FrameworkElement
     private void RestartScroll()
     {
         StopScroll();
-        SetOffset(0);
         _scrollStart = Stopwatch.GetTimestamp();
-        if (_marqueeEnabled && IsRenderActive && _viewportWidth > 0 && ContentWidth > _viewportWidth + 1e-6)
-            ScheduleWake(CaptionMarquee.HoldSeconds);
+        var holdSeconds = UpdateScrollOffset(_scrollStart);
+        if (IsRenderActive && holdSeconds > 0)
+            ScheduleWake(holdSeconds);
     }
 
     private void StopScroll()
@@ -258,10 +258,18 @@ internal sealed class CaptionPanel : FrameworkElement
         if (!_subscribed || !IsRenderActive)
             return;
 
-        SetOffset(CaptionMarquee.GetOffset(ContentWidth - _viewportWidth, _mode,
-            Stopwatch.GetElapsedTime(_scrollStart, now).TotalSeconds, out var holdSeconds));
+        var holdSeconds = UpdateScrollOffset(now);
         if (holdSeconds > 0)
             ScheduleWake(holdSeconds);
+    }
+
+    private double UpdateScrollOffset(long now)
+    {
+        var overflow = ContentWidth - _viewportWidth;
+        var distance = _marqueeEnabled && _viewportWidth > 0 && overflow > 1e-6 ? overflow : 0;
+        SetOffset(CaptionMarquee.GetOffset(distance, _mode,
+            Stopwatch.GetElapsedTime(_scrollStart, now).TotalSeconds, out var holdSeconds, _line?.RightToLeft == true));
+        return holdSeconds;
     }
 
     private void SetOffset(double value)

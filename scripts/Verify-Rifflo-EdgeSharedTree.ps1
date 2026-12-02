@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [string]$PublishDirectory = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64'),
-    [string]$EvidenceDirectory = (Join-Path $PSScriptRoot '..\artifacts\verification\edge-shared-tree')
+    [string]$EvidenceDirectory = (Join-Path $PSScriptRoot '..\artifacts\verification\edge-shared-tree'),
+    [switch]$KeepTemporaryFiles
 )
 
 Set-StrictMode -Version Latest
@@ -248,10 +249,13 @@ try {
 } finally {
     for ($index = $script:ownedProcesses.Count - 1; $index -ge 0; $index--) { Stop-TestProcess $script:ownedProcesses[$index] }
     Save-Evidence 'assertions.json' $script:assertions.ToArray()
-    $resolved = [IO.Path]::GetFullPath($script:tempDir)
-    if ((Split-Path -Parent $resolved) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
-        (Split-Path -Leaf $resolved) -like 'RiffloVerification-*') {
-        Remove-Item -LiteralPath $resolved -Recurse -ErrorAction SilentlyContinue
+    if ($KeepTemporaryFiles) { Write-Host "Temporary test resources: $($script:tempDir)" }
+    else {
+        $resolved = [IO.Path]::GetFullPath($script:tempDir)
+        if ((Split-Path -Parent $resolved) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
+            (Split-Path -Leaf $resolved) -like 'RiffloVerification-*') {
+            Remove-Item -LiteralPath $resolved -Recurse -ErrorAction SilentlyContinue
+        }
     }
 }
 exit 0

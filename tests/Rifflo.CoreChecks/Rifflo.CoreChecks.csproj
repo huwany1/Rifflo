@@ -14,6 +14,7 @@
     <Compile Include="../../src/Rifflo/Audio/AudioOwnershipEvidence.cs" Link="AudioOwnershipEvidence.cs" />
     <Compile Include="../../src/Rifflo/Audio/AudioSourceMatcher.cs" Link="AudioSourceMatcher.cs" />
     <Compile Include="../../src/Rifflo/Audio/SpectrumAnalyzer.cs" Link="SpectrumAnalyzer.cs" />
+    <Compile Include="../../src/Rifflo/DiagnosticOutputs.cs" Link="DiagnosticOutputs.cs" />
     <Compile Include="../../src/Rifflo/DiagnosticWriter.cs" Link="DiagnosticWriter.cs" />
     <Compile Include="../../src/Rifflo/Media/AudioCompetition.cs" Link="AudioCompetition.cs" />
     <Compile Include="../../src/Rifflo/Media/BrowserMediaOwner.cs" Link="BrowserMediaOwner.cs" />
@@ -21,7 +22,9 @@
     <Compile Include="../../src/Rifflo/Obs/*.cs" Link="Obs/%(Filename)%(Extension)" />
     <EmbeddedResource Include="../../src/Rifflo/Obs/BrowserSource.html" LogicalName="Rifflo.Obs.BrowserSource.html" />
     <EmbeddedResource Include="../../src/Rifflo/Obs/OfflineWorker.js" LogicalName="Rifflo.Obs.OfflineWorker.js" />
+    <Compile Include="../../src/Rifflo/PlaybackEventTrace.cs" Link="PlaybackEventTrace.cs" />
     <Compile Include="../../src/Rifflo/Settings/AppSettings.cs" Link="AppSettings.cs" />
+    <Compile Include="../../src/Rifflo/Settings/SettingsInstanceIdentity.cs" Link="SettingsInstanceIdentity.cs" />
     <Compile Include="../../src/Rifflo/Settings/SettingsStore.cs" Link="SettingsStore.cs" />
     <Compile Include="../../src/Rifflo/Settings/SourceOption.cs" Link="SourceOption.cs" />
   </ItemGroup>

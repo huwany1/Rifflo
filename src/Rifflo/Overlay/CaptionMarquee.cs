@@ -10,7 +10,14 @@ internal static class CaptionMarquee
     public static double GetOffset(double distance, CaptionScrollMode mode, double elapsedSeconds) =>
         GetOffset(distance, mode, elapsedSeconds, out _);
 
-    public static double GetOffset(double distance, CaptionScrollMode mode, double elapsedSeconds, out double holdSeconds)
+    public static double GetOffset(double distance, CaptionScrollMode mode, double elapsedSeconds, out double holdSeconds,
+        bool rightToLeft = false)
+    {
+        var traveled = GetTravel(distance, mode, elapsedSeconds, out holdSeconds);
+        return rightToLeft ? Math.Max(0, distance) - traveled : traveled;
+    }
+
+    private static double GetTravel(double distance, CaptionScrollMode mode, double elapsedSeconds, out double holdSeconds)
     {
         holdSeconds = 0;
         if (distance <= 0)

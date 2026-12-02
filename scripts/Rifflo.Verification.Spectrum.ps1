@@ -159,7 +159,7 @@ function Invoke-SpectrumVerification {
         Read-JsonSnapshot $script:settingsPath
     } { param($s) !$s.spectrumEnabled -and !$s.liveCaptureEnabled } 5
     Invoke-RiffloTray '退出'
-    if (!$script:rifflo.WaitForExit(7000)) { throw 'The release instance did not exit from its tray menu.' }
+    if (!$script:rifflo.WaitForExit(7000) -or $script:rifflo.ExitCode -ne 0) { throw 'The release instance did not exit normally from its tray menu.' }
     $oldProcessId = $script:rifflo.Id
     $script:rifflo = Start-Rifflo
     $restart = Wait-Diagnostics 'new PID starts with both settings off for the still-playing track' {
@@ -329,7 +329,9 @@ function Invoke-SpectrumVisibilityVerification([object]$Settings, [object]$Playe
         $null -eq (Find-RiffloWindow $script:rifflo 'Rifflo 桌面悬浮窗')
     ) $stoppedSamples
     Invoke-RiffloTray '退出'
-    if (!$script:rifflo.WaitForExit(7000)) { throw 'The verification instance did not close before testing a legacy profile.' }
+    if (!$script:rifflo.WaitForExit(7000) -or $script:rifflo.ExitCode -ne 0) {
+        throw 'The verification instance did not close normally before testing a legacy profile.'
+    }
 
     @{ spectrumEnabled = $false; textWidth = 280; preferredSource = $other.aumid } |
         ConvertTo-Json | Set-Content -LiteralPath $script:settingsPath -Encoding utf8

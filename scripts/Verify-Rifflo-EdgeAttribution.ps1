@@ -213,7 +213,7 @@ function Invoke-Trial([string]$Kind, [int]$Repetition, [int]$Port) {
     $testPid = 0
     $edgeBefore = @(Get-Process -Name msedge -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
     $results = [Collections.Generic.List[object]]::new()
-    Push-Location $dir
+    Push-Location -LiteralPath $dir
     try {
         if ($Kind -eq 'B') {
             $openArguments = @($session, 'open', 'about:blank', '--browser', 'msedge', '--headed', '--idle-timeout', '90000')

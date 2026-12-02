@@ -127,7 +127,10 @@ pwsh -NoProfile -File .\scripts\Verify-Rifflo.ps1 -Mode Broadcast -PublishDirect
 | --- | --- |
 | `RIFFLO_SETTINGS_PATH` | 指向测试用设置文件。每个设置路径对应一个应用实例。 |
 | `RIFFLO_DIAGNOSTICS` | 指定诊断快照文件，查看播放器来源、频谱模式和采集状态。 |
+| `RIFFLO_EVENT_TRACE` | 指定 JSON Lines 事件追踪文件，记录媒体状态变化、音频采集和应用退出等事件。 |
 | `RIFFLO_FRAME_TRACE` | 已启用诊断时设为 `1`，在快照中记录频谱和滚动文字的帧时间。 |
+
+诊断路径与当前或默认设置路径冲突时，停用对应诊断输出。诊断快照和事件追踪共用路径时，优先保留快照。
 
 </details>
 

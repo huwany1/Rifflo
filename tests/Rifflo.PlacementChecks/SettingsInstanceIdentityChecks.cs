@@ -21,6 +21,7 @@ internal static class SettingsInstanceIdentityChecks
             }
 
             CheckOrdinaryCaseFolding(temporary.FullName, ordinary);
+            CheckLiteralDirectorySuffixes(temporary.FullName);
 
             var sensitive = Directory.CreateDirectory(Path.Join(temporary.FullName, "Sensitive")).FullName;
             if (!SetCaseSensitivity(sensitive, enabled: true))
@@ -103,6 +104,49 @@ internal static class SettingsInstanceIdentityChecks
         }
 
         Console.WriteLine("PASS  ASCII and Unicode settings instance names match filesystem aliases before and after saving");
+    }
+
+    private static void CheckLiteralDirectorySuffixes(string directory)
+    {
+        var originalDirectory = Directory.CreateDirectory(Path.Join(directory, "Settings")).FullName;
+        var originalPath = Path.Join(originalDirectory, "Profile.json");
+        var original = AppSettings.Defaults with { FontSize = 27 };
+        var originalStore = new SettingsStore(originalPath);
+        Require(originalStore.Save(original), "Could not prepare the ordinary settings profile.");
+
+        foreach (var (suffix, saveThroughDevicePath) in new[] { (" ", false), (". ", true) })
+        {
+            var literalDirectory = originalDirectory + suffix;
+            var profile = SettingsStore.ResolveCurrentUserPath(Path.Join(literalDirectory, "Profile.json"));
+            var extendedProfile = @"\\?\" + profile;
+            var deviceProfile = SettingsStore.ResolveCurrentUserPath(@"\\.\" + profile);
+            var expected = AppSettings.Defaults with { FontSize = 31 };
+            var store = new SettingsStore(saveThroughDevicePath ? deviceProfile : profile);
+            var name = SettingsInstanceIdentity.Get(profile, originalPath).Name;
+            Require(store.Load() == AppSettings.Defaults && name != SettingsInstanceIdentity.DefaultName &&
+                SettingsInstanceIdentity.Get(deviceProfile, originalPath).Name == name,
+                "A different settings directory whose name ends in a space must start its own instance before saving.");
+
+            try
+            {
+                Require(store.Save(expected) && new SettingsStore(profile).Load() == expected &&
+                    new SettingsStore(deviceProfile).Load() == expected && new SettingsStore(extendedProfile).Load() == expected &&
+                    originalStore.Load() == original,
+                    "The device, ordinary and extended spellings must share the saved profile in the literal directory.");
+                Require(SettingsInstanceIdentity.Get(profile, originalPath).Name == name &&
+                    SettingsInstanceIdentity.Get(extendedProfile, originalPath).Name == name &&
+                    SettingsInstanceIdentity.Get(deviceProfile, originalPath).Name == name,
+                    "The literal directory's instance name must survive saving and match its extended alias.");
+            }
+            finally
+            {
+                var extendedDirectory = @"\\?\" + literalDirectory;
+                if (Directory.Exists(extendedDirectory))
+                    Directory.Delete(extendedDirectory, recursive: true);
+            }
+        }
+
+        Console.WriteLine("PASS  Settings instance names preserve literal directory names ending in spaces");
     }
 
     private static bool SetCaseSensitivity(string path, bool enabled)

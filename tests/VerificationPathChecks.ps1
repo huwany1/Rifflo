@@ -40,6 +40,64 @@ try {
 }
 
 if ($IsWindows) {
+    $checkoutRoot = [IO.Directory]::CreateTempSubdirectory('Rifflo Verification Checkout ')
+    try {
+        $checkout = $checkoutRoot.CreateSubdirectory('[verification checkout]')
+        $checkoutScripts = $checkout.CreateSubdirectory('scripts').FullName
+        $entryPoints = @(
+            @{ Name = 'Verify-Rifflo.ps1'; Extra = @{} }
+            @{ Name = 'Verify-Rifflo-Animation.ps1'; Extra = @{} }
+            @{ Name = 'Verify-Rifflo-KuGou.ps1'; Extra = @{ Phase = 'Start' } }
+            @{ Name = 'Verify-Rifflo-TrackSwitch.ps1'; Extra = @{} }
+        )
+        foreach ($file in @('Rifflo.Verification.Helpers.ps1') + $entryPoints.Name) {
+            Copy-Item -LiteralPath (Join-Path $scriptDirectory $file) -Destination $checkoutScripts
+        }
+        $publishDir = Join-Path $checkout.FullName 'missing release'
+        $evidenceDir = Join-Path $checkout.FullName 'evidence'
+        $expected = "Release executable not found at $(Join-Path $publishDir 'Rifflo.exe')."
+        $failures = [Collections.Generic.List[string]]::new()
+        foreach ($entry in $entryPoints) {
+            $extra = $entry.Extra
+            $actual = try {
+                & (Join-Path $checkoutScripts $entry.Name) -PublishDirectory $publishDir -EvidenceDirectory $evidenceDir @extra
+            } catch { $_.Exception.Message }
+            if ($actual -cne $expected) {
+                $failures.Add("$($entry.Name) failed to resolve its checkout. Observed: $actual")
+            } else { Write-Output "PASS $($entry.Name) resolves a checkout with brackets" }
+        }
+
+        & {
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+                (Join-Path $scriptDirectory 'Verify-Rifflo-EdgeAttribution.ps1'), [ref]$null, [ref]$null)
+            $definition = $ast.Find({
+                param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-Trial'
+            }, $false)
+            . ([scriptblock]::Create($definition.Extent.Text))
+            $run = $checkout.CreateSubdirectory('Edge results [sample]').FullName
+            $testRoot = $checkout.FullName
+            $stamp = 'stamp'
+            $Volume = 0.05
+            $marker = 'test'
+            $edge = 'fixture Edge'
+            $originalLocation = (Get-Location).Path
+            $launchLocation = Join-Path $run 'A-1'
+            function Get-Process { }
+            function Close-Owned($Process) { }
+            function Start-Owned($Application, $Arguments) {
+                if ((Get-Location).Path -cne $launchLocation) { throw 'Wrong launch directory.' }
+                throw 'Reached the isolated browser launch.'
+            }
+            $actual = try { Invoke-Trial 'A' 1 1234 } catch { $_.Exception.Message }
+            if ($actual -cne 'Reached the isolated browser launch.' -or (Get-Location).Path -cne $originalLocation) {
+                $failures.Add("EdgeAttribution failed to enter and restore a directory with brackets. Observed: $actual")
+            } else { Write-Output 'PASS EdgeAttribution enters and restores a directory with brackets' }
+        }
+        if ($failures.Count) { throw ($failures -join "`n") }
+    } finally {
+        $checkoutRoot.Delete($true)
+    }
+
     $trayRoot = [IO.Directory]::CreateTempSubdirectory('Rifflo Verification Tray ')
     $aliasDirectory = $null
     try {

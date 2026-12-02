@@ -28,7 +28,8 @@ public partial class App : Application
             return;
         }
 
-        var (instanceName, trayName) = SettingsInstanceIdentity.Get(settingsPath, SettingsStore.DefaultPath);
+        var defaultSettingsPath = SettingsStore.DefaultPath;
+        var (instanceName, trayName) = SettingsInstanceIdentity.Get(settingsPath, defaultSettingsPath);
         _showSettings = new EventWaitHandle(false, EventResetMode.AutoReset, instanceName + ".Settings");
         _instanceExiting = new EventWaitHandle(false, EventResetMode.ManualReset, instanceName + ".Exiting");
         _mutex = new Mutex(initiallyOwned: true, instanceName, out _ownsMutex);
@@ -65,7 +66,8 @@ public partial class App : Application
         }
 
         var testMediaPrefix = instanceName == SettingsInstanceIdentity.DefaultName ? null : Environment.GetEnvironmentVariable("RIFFLO_TEST_MEDIA_PREFIX")?.Trim();
-        _controller = new AppController(this, trayName, testMediaPrefix, store, settings);
+        var (diagnostics, eventTrace) = DiagnosticOutputs.FromEnvironment(settingsPath, defaultSettingsPath);
+        _controller = new AppController(this, trayName, testMediaPrefix, store, settings, diagnostics, eventTrace);
         _settingsWait = ThreadPool.RegisterWaitForSingleObject(_showSettings, (_, _) =>
         {
             if (!Dispatcher.HasShutdownStarted)

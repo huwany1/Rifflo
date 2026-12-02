@@ -57,6 +57,7 @@ internal static class Program
         CheckIdleClock();
         CheckMarquee();
         CheckText();
+        CheckBidirectionalMarquee();
         CheckBidirectionalCaption();
         CheckViewportBoundary();
         CheckMarqueePixels();
@@ -188,6 +189,15 @@ internal static class Program
         Check(0, CaptionMarquee.GetOffset(distance, CaptionScrollMode.Bounce, 10), "bounce reaches the start");
         Check(0, CaptionMarquee.GetOffset(distance, CaptionScrollMode.Bounce, 11.99), "bounce next start hold");
         Check(30, CaptionMarquee.GetOffset(distance, CaptionScrollMode.Bounce, 13), "bounce moves left again");
+
+        foreach (var mode in Enum.GetValues<CaptionScrollMode>())
+        foreach (var time in new[] { 0.0, 1.5, 3.5, 5, 6.9, 7, 8.5, 10, 11.99, 13 })
+        {
+            var leftToRight = CaptionMarquee.GetOffset(distance, mode, time, out var ltrHold);
+            var rightToLeft = CaptionMarquee.GetOffset(distance, mode, time, out var rtlHold, rightToLeft: true);
+            Check(distance - leftToRight, rightToLeft, $"{mode} right-to-left offset at {time}s");
+            Check(ltrHold, rtlHold, $"{mode} right-to-left hold at {time}s");
+        }
     }
 
     private static void CheckText()
@@ -272,14 +282,17 @@ internal static class Program
             var artist = FindRun(fields.Drawing, '…');
             Require(title.GlyphRun.BidiLevel % 2 == 1 && artist.GlyphRun.BidiLevel % 2 == 1,
                 $"{mode} attaches terminal punctuation to the independently directed Arabic title and Hebrew artist");
-            Require(title.Bounds.Right < separator.Bounds.Left && separator.Bounds.Right < artist.Bounds.Left,
-                $"{mode} keeps the title, separator and artist in their respective positions");
+            Require(artist.Bounds.Right < separator.Bounds.Left && separator.Bounds.Right < title.Bounds.Left,
+                $"{mode} places the title, separator and artist in right-to-left reading order");
             Require(fields.Drawing.Bounds.Left >= 0 && fields.Drawing.Bounds.Left < 20 && fields.Drawing.Bounds.Right <= fields.Width,
                 $"{mode} measures the entire bidirectional caption from the left edge");
 
-            var mixed = Draw("Song 24 – שלום!");
+            var mixed = Draw("Song 24 – שלום!", "אמן…");
             Require(FindRun(mixed.Drawing, '!').GlyphRun.BidiLevel % 2 == 0,
                 $"{mode} preserves terminal punctuation in a title whose first strong character is left-to-right");
+            Require(FindRun(mixed.Drawing, '!').Bounds.Right < FindRun(mixed.Drawing, '·').Bounds.Left &&
+                FindRun(mixed.Drawing, '·').Bounds.Right < FindRun(mixed.Drawing, '…').Bounds.Left,
+                $"{mode} an independently right-to-left artist does not reverse a left-to-right caption");
             var neutral = Draw("24 …");
             Require(FindRun(neutral.Drawing, '…').GlyphRun.BidiLevel % 2 == 0,
                 $"{mode} uses left-to-right layout when a field has only digits and punctuation");
@@ -301,6 +314,36 @@ internal static class Program
             DrawingGroup nested => GlyphRuns(nested),
             _ => []
         });
+    }
+
+    private static void CheckBidirectionalMarquee()
+    {
+        const double viewport = 160;
+        using var frames = new OverlayFrameClock();
+        var caption = new CaptionPanel(frames);
+        caption.SetDetachedActive(true);
+        try
+        {
+            foreach (var mode in Enum.GetValues<CaptionScrollMode>())
+            {
+                caption.SetViewport(viewport, mode);
+                caption.SetTrack("שלום עולם " + new string('ש', 30) + " סוף", "Artist");
+                Arrange(caption);
+                var distance = caption.ContentWidth - viewport;
+                Require(distance > viewport, $"{mode} needs a title spanning at least two viewports");
+                Check(distance, caption.Offset, $"{mode} initially reveals the reading start of a right-to-left caption");
+                Require(caption.IsScrolling, $"{mode} schedules movement for the overflowing right-to-left caption");
+
+                caption.SetTrack("A long English song title " + new string('W', 30), "אמן");
+                Arrange(caption);
+                Check(0, caption.Offset, $"{mode} a left-to-right title with a right-to-left artist still starts at the left");
+                caption.SetTrack("שלום", "");
+                Arrange(caption);
+                Check(0, caption.Offset, $"{mode} a fitting right-to-left title needs no offset");
+                Require(!caption.IsScrolling, $"{mode} a fitting right-to-left title stays still");
+            }
+        }
+        finally { caption.SetDetachedActive(false); }
     }
 
     private static void VerifyEndGlyph(CaptionDrawing line, double viewportWidth, double pixelsPerDip)

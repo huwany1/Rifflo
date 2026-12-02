@@ -35,6 +35,7 @@ function Get-ReadyAppearanceSettings {
 function Open-AppearanceSettings {
     $activation = Start-Rifflo
     if (!$activation.WaitForExit(5000)) { throw 'The settings activation should exit after waking the existing instance.' }
+    if ($activation.ExitCode -ne 0) { throw "The settings activation failed with exit code $($activation.ExitCode)." }
     Get-ReadyAppearanceSettings
 }
 
@@ -290,7 +291,9 @@ function Invoke-OverlayVerification {
     $previousPid = $script:rifflo.Id
     $settings.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
     Invoke-RiffloTray '退出'
-    if (!$script:rifflo.WaitForExit(7000)) { throw 'Overlay did not exit normally for the settings restart test.' }
+    if (!$script:rifflo.WaitForExit(7000) -or $script:rifflo.ExitCode -ne 0) {
+        throw 'Overlay did not exit normally for the settings restart test.'
+    }
     Remove-Item -LiteralPath $script:diagPath -ErrorAction SilentlyContinue
     $script:rifflo = Start-Rifflo
     $afterRestart = Wait-Diagnostics 'restarted overlay adopts the saved layout, width, and click-through' {
@@ -318,5 +321,8 @@ function Invoke-OverlayVerification {
     Add-Assertion 'restore defaults resets every new setting and updates the desktop overlay' $true @{ config = $defaults; snapshot = $defaultWindow }
     $settings.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
     Invoke-RiffloTray '退出'
-    Add-Assertion 'published overlay exits normally through its own isolated tray icon' ($script:rifflo.WaitForExit(7000)) $script:rifflo.Id
+    $exited = $script:rifflo.WaitForExit(7000)
+    $exitCode = if ($exited) { $script:rifflo.ExitCode }
+    Add-Assertion 'published overlay exits normally through its own isolated tray icon' ($exited -and $exitCode -eq 0) `
+        @{ processId = $script:rifflo.Id; exitCode = $exitCode }
 }

@@ -211,7 +211,7 @@ internal static class AudioSourceMatcher
         // An audio helper can share the selected app's image while a different app owns its branch.
         if (related.Any(session => VerifiedAncestry(session.ProcessId, processes).Skip(1)
             .TakeWhile(process => process.Id != root.Id)
-            .Any(process => HasConflictingAssociation(process, root, source, allowRootWindowAlias: true))))
+            .Any(process => HasConflictingAssociation(process, root, source))))
             return new(MatchState.Ambiguous, basis, MatchReason.ConflictingIdentity);
 
         // Process loopback can include audio before per-session attenuation. Do not mix a muted
@@ -414,18 +414,17 @@ internal static class AudioSourceMatcher
 
     private static bool HasConflictingIdentity(ProcessIdentity process, string source) =>
         process.WindowAppIds.Count > 1 ||
-        (source.Contains('!') && process.AppId.Length != 0 && !Equal(process.AppId, source)) ||
+        (source.Contains('!') && !Path.IsPathFullyQualified(source) && process.AppId.Length != 0 && !Equal(process.AppId, source)) ||
         (process.WindowAppIds.Any(id => Equal(id, source)) &&
             process.AppId.Contains('!') && !Equal(process.AppId, source));
 
-    private static bool HasConflictingAssociation(ProcessIdentity process, ProcessIdentity root, string source,
-        bool allowRootWindowAlias = false) =>
+    private static bool HasConflictingAssociation(ProcessIdentity process, ProcessIdentity root, string source) =>
         HasConflictingIdentity(process, source) ||
         (process.Id != root.Id && !HasExactIdentity(process, source) &&
             ((process.AppId.Length != 0 && !Equal(process.AppId, root.AppId)) ||
-                (process.WindowAppIds.Count != 0 && (!allowRootWindowAlias ||
-                    process.WindowAppIds is not [var windowAlias] || root.WindowAppIds is not [var rootAlias] ||
-                    !Equal(windowAlias, rootAlias)))));
+                (process.WindowAppIds.Count != 0 &&
+                    (process.WindowAppIds is not [var windowAlias] || root.WindowAppIds is not [var rootAlias] ||
+                        !Equal(windowAlias, rootAlias)))));
 
     private static bool IsRelated(ProcessIdentity process, ProcessIdentity root, string source)
     {

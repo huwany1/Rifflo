@@ -6,6 +6,7 @@ namespace Rifflo.Settings;
 
 public sealed class SettingsStore(string path)
 {
+    internal const int MaxLegacyWindowsPath = 260;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private readonly string _path = Path.GetFullPath(path);
 
@@ -23,6 +24,21 @@ public sealed class SettingsStore(string path)
     }
 
     public static SettingsStore ForCurrentUser() => new(CurrentUserPath);
+
+    internal static string DirectoryAccessPath(string directory)
+    {
+        if (!OperatingSystem.IsWindows() || directory.StartsWith(@"\\?\", StringComparison.Ordinal))
+            return directory;
+
+        // A directory opened in isolation must keep suffixes that were interior to the normalized settings path.
+        var devicePath = directory.StartsWith(@"\\.\", StringComparison.Ordinal);
+        if (directory[^1] is not (' ' or '.') && (devicePath || directory.Length < MaxLegacyWindowsPath))
+            return directory;
+
+        if (devicePath)
+            return @"\\?\" + directory[4..];
+        return directory.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + directory[2..] : @"\\?\" + directory;
+    }
 
     internal static string InstanceIdentityPath(string path)
     {
@@ -80,7 +96,7 @@ public sealed class SettingsStore(string path)
         var createdTemporary = false;
         try
         {
-            Directory.CreateDirectory(directory);
+            Directory.CreateDirectory(DirectoryAccessPath(directory));
             using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 createdTemporary = true;
