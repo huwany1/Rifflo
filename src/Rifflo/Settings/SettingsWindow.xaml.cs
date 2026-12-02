@@ -105,26 +105,12 @@ internal partial class SettingsWindow : Window
 
     private void PopulateSources()
     {
-        var options = new List<SourceOption> { new("", "自动选择") };
-        options.AddRange(_sources.Select(source => new SourceOption(source, FormatSource(source))));
-        var preferred = options.FirstOrDefault(option => string.Equals(option.Id, _settings.PreferredSource, StringComparison.OrdinalIgnoreCase));
-        if (preferred is null)
-        {
-            preferred = new SourceOption(_settings.PreferredSource, FormatSource(_settings.PreferredSource) + "（未运行）");
-            options.Add(preferred);
-        }
+        var options = SourceOption.Create(_sources, _settings.PreferredSource);
         PreferredSource.ItemsSource = options;
-        PreferredSource.SelectedItem = preferred;
+        PreferredSource.SelectedItem = options.First(option => string.Equals(option.Id, _settings.PreferredSource, StringComparison.OrdinalIgnoreCase));
     }
 
-    public static string FormatSource(string source)
-    {
-        var appName = source.Split('!', 2)[0];
-        if (appName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-            return System.IO.Path.GetFileNameWithoutExtension(appName);
-        var suffix = appName.LastIndexOf('_');
-        return suffix > 0 && source.Contains('!') ? appName[..suffix] : appName;
-    }
+    public static string FormatSource(string source) => SourceOption.ShortName(source);
 
     private void OptionsChanged(object sender, RoutedEventArgs args)
     {
@@ -233,6 +219,5 @@ internal partial class SettingsWindow : Window
     private void DefaultPosition_Click(object sender, RoutedEventArgs args) => ResetPosition?.Invoke();
     private void ResetDefaults_Click(object sender, RoutedEventArgs args) => ResetAll?.Invoke();
 
-    private sealed record SourceOption(string Id, string Name);
     private sealed record DialogOwner(nint Handle) : Forms.IWin32Window;
 }

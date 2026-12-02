@@ -129,6 +129,26 @@ public static class RiffloVerificationNative
         return windows.ToArray();
     }
 
+    public static int RequestWpfSessionEnd(uint processId)
+    {
+        if (processId == 0)
+            throw new ArgumentOutOfRangeException(nameof(processId));
+
+        const uint QueryEndSession = 0x0011;
+        var requested = 0;
+        foreach (var window in Windows(processId))
+        {
+            if (window.Visible || window.Title.Length != 0 || !window.ClassName.StartsWith("HwndWrapper[", StringComparison.Ordinal))
+                continue;
+
+            var hwnd = new IntPtr(window.Hwnd);
+            GetWindowThreadProcessId(hwnd, out var owner);
+            if (owner == processId && PostMessage(hwnd, QueryEndSession, IntPtr.Zero, IntPtr.Zero))
+                requested++;
+        }
+        return requested;
+    }
+
     public static byte[] ReadEmbeddedManifest(string path)
     {
         const uint LoadLibraryAsDataFile = 2;
@@ -418,6 +438,7 @@ public static class RiffloVerificationNative
     [DllImport("kernel32.dll")] private static extern uint SizeofResource(IntPtr module, IntPtr resource);
     [DllImport("kernel32.dll")] private static extern bool FreeLibrary(IntPtr module);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
+    [DllImport("user32.dll", EntryPoint = "PostMessageW")] private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] private static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, EnumMonitorsProc callback, IntPtr parameter);
     [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")] private static extern bool GetMonitorInfo(IntPtr monitor, ref NativeMonitorInfo info);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool EnumDisplaySettings(string device, int mode, ref DisplayMode settings);

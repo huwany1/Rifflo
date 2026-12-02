@@ -36,7 +36,44 @@ function Stop-TestProcess([Diagnostics.Process]$Process) {
     if (!$Process.WaitForExit(2000)) { $Process.Kill($true); $Process.WaitForExit(3000) | Out-Null }
 }
 
+function Initialize-VerificationNative {
+    if (!('RiffloVerificationNative' -as [type])) {
+        Add-Type -Path (Join-Path $PSScriptRoot 'Rifflo.Verification.Native.cs')
+    }
+}
+
+function Get-RiffloExecutionLevel([string]$Executable) {
+    if (!(Test-Path -LiteralPath $Executable -PathType Leaf)) {
+        throw "Release executable not found at $Executable."
+    }
+    Initialize-VerificationNative
+    $manifest = [xml]::new()
+    $stream = [IO.MemoryStream]::new([RiffloVerificationNative]::ReadEmbeddedManifest($Executable))
+    try { $manifest.Load($stream) }
+    finally { $stream.Dispose() }
+    $level = $manifest.SelectSingleNode("//*[local-name()='requestedExecutionLevel']")
+    if ($null -eq $level) { throw "The release executable does not declare an execution level: $Executable." }
+    $level.GetAttribute('level')
+}
+
+function Test-VerificationShellElevated {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } finally { $identity.Dispose() }
+}
+
+function Assert-RiffloLaunchShell([string]$Executable) {
+    $level = Get-RiffloExecutionLevel $Executable
+    if ($level -eq 'requireAdministrator' -and !(Test-VerificationShellElevated)) {
+        throw "Run from an elevated PowerShell 7 window using the same Windows account as Explorer. The release requires elevation and the test settings are set by the verification shell. Release: $Executable"
+    }
+    $level
+}
+
 function Start-Rifflo([string]$EventTracePath) {
+    $null = Assert-RiffloLaunchShell $script:exe
     $previousSettings = $env:RIFFLO_SETTINGS_PATH
     $previousDiagnostics = $env:RIFFLO_DIAGNOSTICS
     $previousMediaPrefix = $env:RIFFLO_TEST_MEDIA_PREFIX
@@ -46,6 +83,7 @@ function Start-Rifflo([string]$EventTracePath) {
         $env:RIFFLO_DIAGNOSTICS = $script:diagPath
         $env:RIFFLO_TEST_MEDIA_PREFIX = if ($Mode -eq 'Edge') { $null } else { 'Rifflo.Verification.' }
         $env:RIFFLO_EVENT_TRACE = if ($EventTracePath) { $EventTracePath } else { $null }
+        # A redirected caller must be able to finish while the verification instance is still running.
         Register-TestProcess (Start-Process -FilePath $script:exe -WorkingDirectory (Split-Path $script:exe) -PassThru)
     } finally {
         $env:RIFFLO_SETTINGS_PATH = $previousSettings
@@ -175,9 +213,7 @@ function Measure-RiffloPhase([Diagnostics.Process]$Process, [string]$Phase, [int
 }
 
 function Initialize-DesktopInspection {
-    if (!('RiffloVerificationNative' -as [type])) {
-        Add-Type -Path (Join-Path $PSScriptRoot 'Rifflo.Verification.Native.cs')
-    }
+    Initialize-VerificationNative
     Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase,System.Drawing.Common
 }
 

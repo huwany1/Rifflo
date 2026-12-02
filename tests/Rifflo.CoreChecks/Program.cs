@@ -40,6 +40,7 @@ var tests = new (string Name, Action Check)[]
     ("Timeout, pause and changes in ownership or availability revoke a retained recorder", () => AudioMonitorChecks.TransitionRevocation().GetAwaiter().GetResult()),
     ("Missing or invalid settings recover and valid settings round-trip", CheckSettings),
     ("Old settings upgrade and invalid fields recover independently", CheckSettingsCompatibility),
+    ("Settings distinguish players with the same short name and retain unavailable preferences", CheckPreferredSourceLabels),
     ("Outputs default off and round-trip independently of live spectrum capture", CheckBroadcastCaptureSettings),
     ("OBS loopback page, frame backpressure, and same-address reconnect", () => ObsBrowserSourceChecks.VerifyAsync().GetAwaiter().GetResult())
 };
@@ -60,6 +61,29 @@ foreach (var (name, check) in tests)
 }
 
 return failed == 0 ? 0 : 1;
+
+static void CheckPreferredSourceLabels()
+{
+    const string radio = "Contoso.Suite_123456789abcd!Radio";
+    const string records = "Contoso.Suite_123456789abcd!Records";
+    var active = SourceOption.Create([radio, records, "SinglePlayer.exe"], "");
+    Require(active.SequenceEqual([new("", "自动选择"), new(radio, radio), new(records, records), new("SinglePlayer.exe", "SinglePlayer")]),
+        "Only conflicting names should use the full source IDs, without changing order or selection values.");
+
+    var offline = SourceOption.Create([radio], records);
+    Require(offline.SequenceEqual([new("", "自动选择"), new(radio, radio), new(records, records + "（未运行）")]),
+        "The saved inactive preference should remain individually identifiable.");
+    Require(SourceOption.Create([radio], radio.ToUpperInvariant()).SequenceEqual([new("", "自动选择"), new(radio, "Contoso.Suite")]),
+        "A single known source returns to its short name and a case-insensitive match stays active.");
+
+    if (OperatingSystem.IsWindows())
+    {
+        const string installed = @"C:\Music!\player.exe";
+        const string portable = @"D:\Portable\Player.exe";
+        Require(SourceOption.Create([installed, portable], "").SequenceEqual([new("", "自动选择"), new(installed, installed), new(portable, portable)]),
+            "Distinct executable paths should remain distinguishable, including an exclamation mark in a directory name.");
+    }
+}
 
 static void CheckSelection()
 {

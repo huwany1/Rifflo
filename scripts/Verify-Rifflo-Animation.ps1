@@ -21,6 +21,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Rifflo.Verification.Helpers.ps1')
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$script:exe = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Rifflo.exe'))
+$null = Assert-RiffloLaunchShell $script:exe
 if (!$EvidenceDirectory) {
     $EvidenceDirectory = Join-Path $repo ('artifacts\verification\animation-framerate-20261124\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 }
@@ -33,7 +35,6 @@ $script:tempDir = Join-Path ([IO.Path]::GetTempPath()) ('RiffloAnimation-' + [Gu
 New-Item -ItemType Directory -Path $script:tempDir | Out-Null
 $script:settingsPath = Join-Path $script:tempDir 'settings.json'
 $script:diagPath = Join-Path $script:tempDir 'diagnostics.json'
-$script:exe = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Rifflo.exe'))
 $script:rifflo = $null
 $script:player = $null
 $script:monitorEvidence = $null

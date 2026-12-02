@@ -19,20 +19,11 @@ $ErrorActionPreference = 'Stop'
 if ($IsolateBroadcastExecutable -and $Mode -ne 'Broadcast') {
     throw '-IsolateBroadcastExecutable requires -Mode Broadcast.'
 }
-if ($Mode -eq 'Broadcast') {
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    try {
-        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
-        if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-            throw 'Run this verification from an elevated PowerShell 7 window using the same Windows account as Explorer.'
-        }
-    } finally { $identity.Dispose() }
-}
 if ($Mode -eq 'EdgeSharedTree') {
     $arguments = @{ PublishDirectory = $PublishDirectory }
     if ($EvidenceDirectory) { $arguments.EvidenceDirectory = $EvidenceDirectory }
     & (Join-Path $PSScriptRoot 'Verify-Rifflo-EdgeSharedTree.ps1') @arguments
-    exit 0
+    exit $LASTEXITCODE
 }
 
 . (Join-Path $PSScriptRoot 'Rifflo.Verification.Helpers.ps1')
@@ -42,6 +33,11 @@ if ($Mode -eq 'Spectrum') { . (Join-Path $PSScriptRoot 'Rifflo.Verification.Spec
 if ($Mode -eq 'Broadcast') { . (Join-Path $PSScriptRoot 'Rifflo.Verification.Broadcast.ps1') }
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$script:publishedExe = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Rifflo.exe'))
+if ($Mode -ne 'Fixtures') { $null = Assert-RiffloLaunchShell $script:publishedExe }
+if ($Mode -eq 'Broadcast' -and !(Test-VerificationShellElevated)) {
+    throw 'Run this verification from an elevated PowerShell 7 window using the same Windows account as Explorer.'
+}
 if (!$EvidenceDirectory) { $EvidenceDirectory = Join-Path $repo ("artifacts\verification\" + $Mode.ToLowerInvariant()) }
 $EvidenceDirectory = [IO.Path]::GetFullPath($EvidenceDirectory)
 New-Item -ItemType Directory -Path $EvidenceDirectory -Force | Out-Null
@@ -53,7 +49,6 @@ New-Item -ItemType Directory -Path $script:tempDir | Out-Null
 $settingsName = 'check-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
 $script:settingsPath = Join-Path $script:tempDir "$settingsName.json"
 $script:diagPath = Join-Path $script:tempDir 'diagnostics.json'
-$script:publishedExe = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Rifflo.exe'))
 $script:exe = $script:publishedExe
 $script:rifflo = $null
 $exitCode = 0
@@ -477,8 +472,62 @@ function Test-SettingsSaveRecovery([object]$Settings) {
     } { param($s) $s.textWidth -eq $original } 5 | Out-Null
 }
 
+function Start-RiffloAfterInstanceHandoff {
+    $path = [IO.Path]::GetFullPath($script:settingsPath).ToUpperInvariant()
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($path)))
+    $name = "Local\Rifflo.ebb9f26fd18a4bf091d3933224eee542.$hash"
+    $created = $false
+    $previous = [Threading.Mutex]::new($true, $name, [ref]$created)
+    $activation = $exiting = $null
+    try {
+        if (!$created) { throw 'The isolated verification profile is already in use.' }
+        $activation = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::AutoReset, "$name.Settings")
+        $exiting = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, "$name.Exiting")
+        $null = $exiting.Set()
+        $replacement = Start-Rifflo
+        if ($activation.WaitOne(2000) -or $replacement.HasExited) {
+            throw 'Rifflo discarded the launch while the previous instance was exiting.'
+        }
+        '{"animationFrameRate":60}' | Set-Content -LiteralPath $script:settingsPath -Encoding utf8NoBOM
+    } finally {
+        if ($created) { $previous.ReleaseMutex() }
+        $previous.Dispose()
+        if ($null -ne $exiting) { $exiting.Dispose() }
+        if ($null -ne $activation) { $activation.Dispose() }
+    }
+    $ready = Wait-Diagnostics 'replacement starts with the previous instance final settings' {
+        param($s) $s.processId -eq $replacement.Id -and $s.animationFrameRate -eq 60
+    }
+    Add-Assertion 'a launch during exit waits for the previous instance and loads its final settings' $true `
+        @{ replacementPid = $replacement.Id; frameRate = $ready.animationFrameRate }
+    $replacement
+}
+
+function Test-SessionEndWhilePlaying {
+    if (!$script:ownedProcesses.Contains($script:rifflo) -or $script:rifflo.HasExited) {
+        throw 'The playback instance is not an active process owned by this test.'
+    }
+    $opening = Start-Rifflo
+    $settings = Get-ProductWindowRoot
+    if (!$opening.WaitForExit(5000) -or $opening.ExitCode -ne 0) { throw 'The second launch did not open settings and exit normally.' }
+    $before = Wait-Diagnostics 'settings and the real overlay are visible together' {
+        param($s) $s.processId -eq $script:rifflo.Id -and $s.state -eq 'Playing' -and $s.visible -and $s.settingsVisible
+    }
+    $enable60 = $before.animationFrameRate -ne 60
+    Set-SettingToggle $settings 'Animation60Fps' $enable60
+    if ([RiffloVerificationNative]::RequestWpfSessionEnd($script:rifflo.Id) -eq 0 -or !$script:rifflo.WaitForExit(7000)) {
+        throw 'The isolated playback instance did not handle the WPF session-end notification.'
+    }
+    $saved = Read-JsonSnapshot $script:settingsPath
+    $savedRate = if ($null -ne $saved) { $saved.animationFrameRate }
+    $expected = if ($enable60) { 60 } else { 30 }
+    Add-Assertion 'session end with settings and the playing overlay visible exits and saves' (
+        $script:rifflo.ExitCode -eq 0 -and $savedRate -eq $expected
+    ) @{ exitCode = $script:rifflo.ExitCode; frameRate = $savedRate; expected = $expected }
+}
+
 function Invoke-DesktopVerification {
-    $script:rifflo = Start-Rifflo
+    $script:rifflo = Start-RiffloAfterInstanceHandoff
     $idle = Wait-Diagnostics 'without actively playing media' { param($s) !$s.visible -and !$s.preview -and !$s.capturing }
     Add-Assertion 'idle launch uses tray without overlay or preview' ($null -eq (Find-RiffloWindow $script:rifflo 'Rifflo 设置')) $idle
     $secondary = Start-Rifflo
@@ -508,6 +557,7 @@ function Invoke-DesktopVerification {
     Set-Playback $player 'Rifflo Position' 'low.wav' -Artist '4AGX'
     Wait-Diagnostics 'real overlay with live spectrum' { param($s) $s.title -eq 'Rifflo Position' -and $s.visible -and $s.capturing } | Out-Null
     Invoke-PlacementVerification -CrossMonitor:$CrossMonitor
+    Test-SessionEndWhilePlaying
 }
 try {
     if ($IsolateBroadcastExecutable) {

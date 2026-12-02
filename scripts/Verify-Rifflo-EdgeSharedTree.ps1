@@ -11,18 +11,19 @@ $Repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $Repo 'scripts\Rifflo.Verification.Helpers.ps1')
 $Mode = 'Edge'
 $release = (Resolve-Path -LiteralPath $PublishDirectory).Path
+$script:exe = Join-Path $release 'Rifflo.exe'
+$null = Assert-RiffloLaunchShell $script:exe
 $Sdk = Join-Path $Repo '.tools\dotnet\dotnet.exe'
 if (!(Test-Path -LiteralPath $Sdk)) { $Sdk = (Get-Command dotnet).Source }
 $EvidenceDirectory = [IO.Path]::GetFullPath($EvidenceDirectory)
 New-Item -ItemType Directory -Path $EvidenceDirectory -Force | Out-Null
-Remove-Item -LiteralPath (Join-Path $EvidenceDirectory 'error.json') -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $EvidenceDirectory 'error.json'), (Join-Path $EvidenceDirectory 'environment-limit.json') -ErrorAction SilentlyContinue
 $script:ownedProcesses = [System.Collections.Generic.List[Diagnostics.Process]]::new()
 $script:assertions = [System.Collections.Generic.List[object]]::new()
 $script:tempDir = Join-Path ([IO.Path]::GetTempPath()) ('RiffloVerification-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $script:tempDir | Out-Null
 $script:settingsPath = Join-Path $script:tempDir 'settings.json'
 $script:diagPath = Join-Path $script:tempDir 'diagnostics.json'
-$script:exe = Join-Path $release 'Rifflo.exe'
 $script:fixture = Join-Path $Repo 'tests\Rifflo.PlaybackFixture\bin\Release\net10.0-windows10.0.26100.0\Rifflo.PlaybackFixture.exe'
 $samples = [System.Collections.Generic.List[object]]::new()
 $transitionSamples = [System.Collections.Generic.List[object]]::new()
@@ -212,7 +213,8 @@ try {
     $verifiedMix = @($concurrentRows | Where-Object { $_.rawBothAudibleSamples -ge 6 -and $_.bothPagesAdvancing }).Count -eq 2
     if (!$verifiedMix -or !$reportedTwoSources) {
         Save-Evidence 'environment-limit.json' @{ verifiedMix = $verifiedMix; reportedTwoSources = $reportedTwoSources }
-        Write-Host 'OBSERVED this Edge run did not sustain both audible pages with distinct Windows media registrations.'
+        Write-Warning 'UNVERIFIED: Edge did not sustain both audible pages with distinct Windows media registrations.'
+        exit 2
     } else {
         $unexpected = @($concurrentSamples | Where-Object {
             $_.rifflo.source -ne $selected.sourceAppUserModelId -or $_.rifflo.spectrumMode -ne 'AutomaticPreset' -or
@@ -246,3 +248,4 @@ try {
         Remove-Item -LiteralPath $resolved -Recurse -ErrorAction SilentlyContinue
     }
 }
+exit 0

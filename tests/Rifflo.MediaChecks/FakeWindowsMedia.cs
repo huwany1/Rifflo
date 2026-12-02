@@ -23,6 +23,7 @@ namespace Windows.Foundation
         public Action? OnCancel { get; init; }
         public int CancelCalls => Volatile.Read(ref cancelCalls);
         public void Complete(T result) => completion.SetResult(result);
+        public void Fail(Exception error) => completion.SetException(error);
 
         public void Cancel()
         {
@@ -70,7 +71,8 @@ namespace Windows.Media.Control
         public bool FailSourceRead { get; set; }
         public IAsyncOperation<Properties> InitialMetadata { init => operation = value; }
         public Action? BeforeReadMetadata { get; set; }
-        public PlaybackStatus Status { get; init; } = PlaybackStatus.Playing;
+        public PlaybackStatus Status { get; set; } = PlaybackStatus.Playing;
+        public Func<GlobalSystemMediaTransportControlsSessionPlaybackInfo?>? ReadPlayback { get; set; }
         public int SourceReads => Volatile.Read(ref sourceReads);
 
         public string? SourceAppUserModelId
@@ -86,7 +88,7 @@ namespace Windows.Media.Control
         public event Action<Session, MediaPropertiesChangedEventArgs>? MediaPropertiesChanged;
         public int SubscriptionCount => (PlaybackInfoChanged?.GetInvocationList().Length ?? 0) +
             (MediaPropertiesChanged?.GetInvocationList().Length ?? 0);
-        public GlobalSystemMediaTransportControlsSessionPlaybackInfo GetPlaybackInfo() => new(Status);
+        public GlobalSystemMediaTransportControlsSessionPlaybackInfo? GetPlaybackInfo() => ReadPlayback is { } read ? read() : new(Status);
         public IAsyncOperation<Properties> TryGetMediaPropertiesAsync()
         {
             var current = Volatile.Read(ref operation);
@@ -97,9 +99,11 @@ namespace Windows.Media.Control
 
         public void ChangeMetadata(IAsyncOperation<Properties> next)
         {
-            Volatile.Write(ref operation, next);
+            SetMetadata(next);
             MediaPropertiesChanged?.Invoke(this, new());
         }
+
+        public void SetMetadata(IAsyncOperation<Properties> next) => Volatile.Write(ref operation, next);
     }
 
     internal sealed class GlobalSystemMediaTransportControlsSessionManager

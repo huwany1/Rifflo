@@ -15,9 +15,10 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Rifflo.Verification.Helpers.ps1')
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$script:exe = (Resolve-Path (Join-Path $PublishDirectory 'Rifflo.exe')).Path
+$null = Assert-RiffloLaunchShell $script:exe
 $EvidenceDirectory = [IO.Path]::GetFullPath($EvidenceDirectory)
 New-Item -ItemType Directory -Path $EvidenceDirectory -Force | Out-Null
-$script:exe = (Resolve-Path (Join-Path $PublishDirectory 'Rifflo.exe')).Path
 $fixtureProject = Join-Path $repo 'tests\Rifflo.PlaybackFixture\Rifflo.PlaybackFixture.csproj'
 $script:fixture = Join-Path (Split-Path $fixtureProject) 'bin\Release\net10.0-windows10.0.26100.0\Rifflo.PlaybackFixture.exe'
 if (!(Test-Path -LiteralPath $script:fixture)) {

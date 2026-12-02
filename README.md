@@ -106,6 +106,18 @@ dotnet run --project .\tests\Rifflo.OverlayChecks -c Release
 pwsh -NoProfile -File .\scripts\Verify-Rifflo.ps1 -Mode Broadcast -PublishDirectory .\artifacts\publish\win-x64
 ```
 
+使用当前发布包运行其他桌面验收时，也应在同一个 Windows 用户的管理员 PowerShell 中启动测试实例。仅生成测试素材的 `-Mode Fixtures` 可在普通 PowerShell 中运行。
+
+使用 `-Mode EdgeSharedTree` 验证 Edge 共用进程树时，退出码 `0` 表示通过，`1` 表示失败，`2` 表示实测环境未满足验收条件。证据目录中的 `environment-limit.json` 会记录缺少的条件。
+
+验证真实酷狗前，先用普通权限打开酷狗并播放第一首测试歌曲。当前发布包的 `Start` 从同账号的管理员 PowerShell 运行，历史普通权限包的 `Start` 从普通 PowerShell 运行。
+
+```powershell
+.\scripts\Verify-Rifflo-KuGou.ps1 -Phase Start -PublishDirectory .\artifacts\publish\win-x64 -EvidenceDirectory .\artifacts\verification\kugou-run
+```
+
+后续各阶段沿用相同路径。用普通 PowerShell 运行 `Songs`。正常退出酷狗后运行 `Exited`，重新打开酷狗并播放后运行 `Restarted`，再运行 `Isolation`。`Finish` 会清理测试实例和临时文件。若当前发布包的测试实例仍在运行，请从同账号的管理员 PowerShell 运行 `Finish`。
+
 日常设置保存在 `%LOCALAPPDATA%\Rifflo\settings.json`。测试时可通过以下环境变量指定独立的设置和诊断文件。
 
 | 变量 | 用途 |

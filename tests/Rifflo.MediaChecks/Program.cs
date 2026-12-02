@@ -5,10 +5,19 @@ using Windows.Foundation;
 using Manager = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager;
 using Properties = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties;
 using Session = Windows.Media.Control.GlobalSystemMediaTransportControlsSession;
+using PlaybackInfo = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackInfo;
 using PlaybackStatus = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus;
 
 var tests = new (string Name, Func<Task> Check)[]
 {
+    ("A failed playback status read recovers without another Windows media event", CheckPlaybackReadRecovery),
+    ("A prolonged playback status fault expires the old state and recovers", CheckPlaybackReadExpiry),
+    ("Playback retries stop when the media session is replaced or the monitor is disposed", CheckPlaybackReadRemoval),
+    ("A scheduled metadata retry stops on pause and restarts once playback resumes", CheckPausedMetadataRetry),
+    ("Failed media properties reads recover without any new provider event", CheckMetadataRetry),
+    ("A failed refresh keeps a current caption briefly and then expires it", CheckMetadataRetryDisplayDeadline),
+    ("Automatic media properties retries cannot publish after session replacement or disposal", CheckMetadataRetryRemoval),
+    ("Hung properties requests limit automatic retries until a request finishes", CheckMetadataRetryCapacity),
     ("Queued metadata events cannot supersede an expired display deadline", CheckQueuedMetadataDeadline),
     ("A previous display deadline cannot erase successfully recovered metadata", CheckRetiredMetadataDeadline),
     ("Blocked metadata cancellation is bounded while each player can publish new titles", CheckMetadataCancellationLimit),
@@ -340,6 +349,242 @@ static async Task CheckMetadata()
         "Interleaved playback and title notifications cannot reapply an older result before a timeout.");
 }
 
+static async Task CheckMetadataRetry()
+{
+    foreach (bool synchronous in new[] { true, false })
+    {
+        var initial = new Operation<Properties>();
+        var requested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var session = new Session("") { InitialMetadata = initial };
+        int reads = 0;
+        session.BeforeReadMetadata = () =>
+        {
+            if (Interlocked.Increment(ref reads) != 1)
+                return;
+            requested.TrySetResult();
+            if (synchronous)
+                throw new InvalidOperationException("Properties unavailable");
+        };
+        await using var fixture = new Fixture(session);
+        await fixture.Start();
+        await requested.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        var began = Stopwatch.GetTimestamp();
+        session.SetMetadata(Ready("Recovered track"));
+        if (!synchronous)
+            initial.Fail(new InvalidOperationException("Properties unavailable"));
+
+        await fixture.WaitFor(state => state is { Title: "Recovered track", AudioEligible: true });
+        Require(reads == 2 && Stopwatch.GetElapsedTime(began) >= TimeSpan.FromMilliseconds(200),
+            "Retry the same playing session with a delay and without waiting for a media event.");
+    }
+
+    var empty = new Session("");
+    int emptyReads = 0;
+    empty.BeforeReadMetadata = () => Interlocked.Increment(ref emptyReads);
+    await using var emptyFixture = new Fixture(empty);
+    await emptyFixture.Start();
+    await Task.Delay(900);
+    Require(emptyReads == 1 && !emptyFixture.State.AudioEligible,
+        "A successful empty title requires a provider update and does not schedule retries.");
+}
+
+static async Task CheckPlaybackReadRecovery()
+{
+    var session = new Session("Original track");
+    int failNext = 1;
+    int reads = 0;
+    session.ReadPlayback = () =>
+    {
+        Interlocked.Increment(ref reads);
+        if (Interlocked.Exchange(ref failNext, 0) != 0)
+            throw new InvalidOperationException("Playback state unavailable");
+        return new(PlaybackStatus.Playing);
+    };
+    await using var fixture = new Fixture(session);
+    await fixture.Start();
+    await fixture.WaitFor(state => state is { Title: "Original track", State: PlayState.Playing, AudioEligible: true });
+    Require(reads == 2, "Recover on the same session after its initial playback status read fails.");
+
+    var changes = new ConcurrentQueue<TrackState>();
+    fixture.Monitor.Changed += changes.Enqueue;
+    Volatile.Write(ref failNext, 1);
+    session.NotifyPlayback();
+    await fixture.WaitFor(_ => Volatile.Read(ref reads) >= 4);
+    Require(fixture.State is { Title: "Original track", State: PlayState.Playing, AudioEligible: true } &&
+        changes.All(state => state.IsPlaying && state.AudioEligible),
+        "A brief fault should not clear a confirmed playback state before a retry succeeds.");
+}
+
+static async Task CheckPlaybackReadExpiry()
+{
+    var session = new Session("Original track");
+    int playbackReadMode = 0;
+    int reads = 0;
+    session.ReadPlayback = () =>
+    {
+        Interlocked.Increment(ref reads);
+        return Volatile.Read(ref playbackReadMode) switch
+        {
+            1 => throw new InvalidOperationException("Playback state unavailable"),
+            2 => null,
+            _ => new PlaybackInfo(PlaybackStatus.Playing)
+        };
+    };
+    await using var fixture = new Fixture(session);
+    await fixture.Start();
+    await fixture.WaitFor(state => state.IsPlaying);
+
+    Volatile.Write(ref playbackReadMode, 1);
+    var failedAt = Stopwatch.GetTimestamp();
+    session.NotifyPlayback();
+    await fixture.WaitFor(state => state is { Title: "", State: PlayState.None, AudioEligible: false });
+    Require(Stopwatch.GetElapsedTime(failedAt) >= TimeSpan.FromMilliseconds(180),
+        "Keep the old state only during a short retry grace period.");
+    Volatile.Write(ref playbackReadMode, 0);
+    await fixture.WaitFor(state => state is { Title: "Original track", State: PlayState.Playing, AudioEligible: true });
+
+    Volatile.Write(ref playbackReadMode, 2);
+    session.NotifyPlayback();
+    await fixture.WaitFor(state => state is { Title: "", State: PlayState.None, AudioEligible: false });
+    int readsAtEmptyState = Volatile.Read(ref reads);
+    await Task.Delay(750);
+    Require(reads == readsAtEmptyState, "A successful read without playback info is not a retryable fault.");
+}
+
+static async Task CheckPlaybackReadRemoval()
+{
+    foreach (bool replace in new[] { true, false })
+    {
+        int reads = 0;
+        var original = new Session("Obsolete track");
+        original.ReadPlayback = () =>
+        {
+            Interlocked.Increment(ref reads);
+            throw new InvalidOperationException("Playback state unavailable");
+        };
+        await using var fixture = new Fixture(original);
+        await fixture.Start();
+        if (replace)
+        {
+            var replacement = new Session("Replacement track", "Other.Player");
+            fixture.SessionManager.GetSessionList = () => [replacement];
+            fixture.SessionManager.NotifySessions();
+            await fixture.WaitFor(state => state.Title == "Replacement track");
+        }
+        else
+        {
+            await fixture.DisposeAsync();
+        }
+
+        await Task.Delay(750);
+        Require(reads == 1 && !fixture.ObservedObsoleteTrack,
+            "A scheduled retry must release the retired wrapper without reading or publishing it again.");
+    }
+}
+
+static async Task CheckPausedMetadataRetry()
+{
+    var session = new Session("Original track", "MSEdge");
+    int reads = 0;
+    session.BeforeReadMetadata = () => Interlocked.Increment(ref reads);
+    await using var fixture = new Fixture(session);
+    await fixture.Start();
+    await fixture.WaitFor(state => state is { Title: "Original track", BrowserOwnerProbeStatus: "UnsupportedNowPlayingVersion" });
+
+    var failed = new Operation<Properties>();
+    failed.Fail(new InvalidOperationException("Properties unavailable"));
+    session.ChangeMetadata(failed);
+    // The freshness status is published by the failed read after scheduling its retry.
+    await fixture.WaitFor(state => state.BrowserOwnerProbeStatus == "PublicEdgeMetadataNotCurrent");
+    session.Status = PlaybackStatus.Paused;
+    session.NotifyPlayback();
+    await fixture.WaitFor(state => state is { State: PlayState.Paused, IsTransition: false });
+    await Task.Delay(650);
+    Require(reads == 2, "Pausing must cancel the scheduled properties retry without issuing another read.");
+
+    session.SetMetadata(Ready("Recovered track"));
+    session.Status = PlaybackStatus.Playing;
+    session.NotifyPlayback();
+    await fixture.WaitFor(state => state is { Title: "Recovered track", State: PlayState.Playing, AudioEligible: true });
+    await Task.Delay(650);
+    Require(reads == 3, "A successful retry after resuming ends the retry cycle.");
+}
+
+static async Task CheckMetadataRetryDisplayDeadline()
+{
+    await using var fixture = new Fixture(new("Original track"));
+    await fixture.Start();
+    await fixture.WaitFor(state => state.Title == "Original track");
+
+    var failed = new Operation<Properties>();
+    failed.Fail(new InvalidOperationException("Properties unavailable"));
+    fixture.Session.ChangeMetadata(failed);
+    await failed.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+    await Task.Delay(600);
+    Require(fixture.State is { Title: "Original track", IsTransition: false, AudioEligible: true },
+        "A temporary provider fault should not instantly hide or change the displayed caption.");
+    await fixture.WaitFor(state => state is { Title: "", IsTransition: false, AudioEligible: false });
+
+    fixture.Session.SetMetadata(Ready("Recovered track"));
+    await fixture.WaitFor(state => state is { Title: "Recovered track", AudioEligible: true });
+}
+
+static async Task CheckMetadataRetryRemoval()
+{
+    foreach (bool replace in new[] { true, false })
+    {
+        var initial = new Operation<Properties>();
+        var retry = new Operation<Properties>();
+        var original = new Session("") { InitialMetadata = initial };
+        await using var fixture = new Fixture(original);
+        await fixture.Start();
+        await initial.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        original.SetMetadata(retry);
+        initial.Fail(new InvalidOperationException("Properties unavailable"));
+        await retry.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+
+        if (replace)
+        {
+            var replacement = new Session("Replacement track");
+            fixture.SessionManager.GetSessionList = () => [replacement];
+            fixture.SessionManager.NotifySessions();
+            await fixture.WaitFor(state => state.Title == "Replacement track");
+        }
+        else
+        {
+            await fixture.DisposeAsync();
+        }
+
+        retry.Complete(new("Obsolete track"));
+        await Task.Delay(150);
+        Require(!fixture.ObservedObsoleteTrack && fixture.State.Title == (replace ? "Replacement track" : ""),
+            "A retired retry must not publish into a replacement session or after disposal.");
+    }
+}
+
+static async Task CheckMetadataRetryCapacity()
+{
+    var first = new Operation<Properties>();
+    var second = new Operation<Properties>();
+    var original = new Session("") { InitialMetadata = first };
+    int reads = 0;
+    original.BeforeReadMetadata = () => Interlocked.Increment(ref reads);
+    await using var fixture = new Fixture(original);
+    await fixture.Start();
+    await first.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+    original.SetMetadata(second);
+    await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(8));
+    original.SetMetadata(Ready("Recovered track"));
+    await Task.Delay(6200);
+    Require(reads == 2 && fixture.State.Title.Length == 0 && first.CancelCalls == 1 && second.CancelCalls == 1,
+        "Wait when two timed-out requests still retain provider capacity.");
+
+    first.Complete(new("Obsolete track"));
+    await fixture.WaitFor(state => state is { Title: "Recovered track", AudioEligible: true });
+    second.Complete(new("Obsolete track"));
+    Require(reads == 3 && !fixture.ObservedObsoleteTrack, "Free a retry slot without publishing either retired result.");
+}
+
 static async Task CheckContinuousPendingMetadata()
 {
     await using var fixture = new Fixture(new("Original track"));
@@ -503,7 +748,7 @@ static async Task CheckHardTimeout()
         await cancellationEntered.Task.WaitAsync(TimeSpan.FromSeconds(4));
         Require(hung.CancelCalls == 1 && Stopwatch.GetElapsedTime(startedAt) >= TimeSpan.FromSeconds(4.75),
             "Allow bounded late results before requesting cancellation once.");
-        fixture.Session.ChangeMetadata(Ready("Recovered track"));
+        fixture.Session.SetMetadata(Ready("Recovered track"));
         await fixture.WaitFor(state => state.Title == "Recovered track");
         Require(hung.CancelCalls == 1, "A cancellation still in progress is not repeated on recovery.");
     }

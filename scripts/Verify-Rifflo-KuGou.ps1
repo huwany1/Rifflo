@@ -14,6 +14,12 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Rifflo.Verification.Helpers.ps1')
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$script:exe = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Rifflo.exe'))
+$shellElevated = Test-VerificationShellElevated
+$executionLevel = if ($Phase -eq 'Start') { Assert-RiffloLaunchShell $script:exe }
+if ($shellElevated -and ($Phase -notin 'Start', 'Finish' -or $executionLevel -eq 'asInvoker')) {
+    throw 'Run this phase from a regular PowerShell 7 window using the same Windows account as KuGou.'
+}
 $EvidenceDirectory = [IO.Path]::GetFullPath($EvidenceDirectory)
 New-Item -ItemType Directory -Path $EvidenceDirectory -Force | Out-Null
 $manifestPath = Join-Path $EvidenceDirectory 'run.json'
@@ -24,7 +30,6 @@ $script:edgeIds = @()
 $script:assertions = [System.Collections.Generic.List[object]]::new()
 $script:ownedProcesses = [System.Collections.Generic.List[Diagnostics.Process]]::new()
 $script:fixture = Join-Path $repo 'tests\Rifflo.PlaybackFixture\bin\Release\net10.0-windows10.0.26100.0\Rifflo.PlaybackFixture.exe'
-$script:exe = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Rifflo.exe'))
 $edgePath = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'
 $edgeTitle = 'Rifflo Edge 6000 Hz'
 $steadySamples = 5
@@ -42,6 +47,7 @@ Remove-Item -LiteralPath $errorLog -ErrorAction SilentlyContinue
 
 function Get-LiveDiagnostics {
     $sample = Read-JsonSnapshot $script:diagPath
+    if ($sample -and $sample.processId -ne $script:rifflo.Id) { return $null }
     if ($sample -and $sample.title -and $sample.source -ne 'kugou' -and $sample.title -cne $edgeTitle) {
         $sample.title = '[existing desktop media session]'
         $sample.artist = ''
@@ -70,6 +76,13 @@ function Get-Integrity([int]$ProcessId) {
 
 function Test-MediumToken([object]$Token) {
     !$Token.elevated -and $Token.integrityRid -eq 8192 -and $Token.sessionId -gt 0
+}
+
+function Test-RiffloReleaseToken([object]$Token, [string]$ExecutionLevel) {
+    if ($ExecutionLevel -eq 'requireAdministrator') {
+        return $Token.elevated -and $Token.integrityRid -ge 0x3000 -and $Token.sessionId -gt 0
+    }
+    Test-MediumToken $Token
 }
 
 function Wait-RealTrack([scriptblock]$Condition) {
@@ -311,7 +324,9 @@ function Invoke-IsolationTrial {
     $oldBrowsers = @(Get-Process msedge -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
     Start-RealEdge
     $edgeToken = Get-Integrity $script:edge.Id
-    Add-Assertion 'temporary Edge root runs at medium integrity in the interactive session' (Test-MediumToken $edgeToken) $edgeToken
+    Add-Assertion 'temporary Edge root runs at medium integrity in the interactive session' (
+        (Test-MediumToken $edgeToken) -and $edgeToken.sessionId -eq $script:rifflo.SessionId
+    ) $edgeToken
     $first = @(Read-SteadyWindow 'mixed-edge-on')
     Set-EdgeTone $false
     $off = @(Read-SteadyWindow 'mixed-edge-off')
@@ -416,6 +431,11 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Playback probe build failed.' }
         $kg = Get-KuGouMain
         if (!$kg -or !$kg.Path) { throw 'Start the real KuGou application in the current session before the test.' }
+        $shellToken = Get-Integrity $PID
+        $kugouToken = Get-Integrity $kg.Id
+        if (!(Test-MediumToken $kugouToken) -or $kugouToken.sessionId -ne $shellToken.sessionId -or $kugouToken.userSid -ne $shellToken.userSid) {
+            throw 'Start KuGou with standard privileges in the current interactive session and run Start as that same Windows account.'
+        }
         $temp = Join-Path ([IO.Path]::GetTempPath()) ('RiffloKuGou-' + [Guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $temp | Out-Null
         & $script:fixture --generate-kugou $temp
@@ -429,16 +449,18 @@ try {
         $script:rifflo = Start-Rifflo
         $trial = [pscustomobject]@{
             tempDirectory = $temp; kugouPath = $kg.Path; releasePath = $script:exe
+            releaseExecutionLevel = $executionLevel
             releasePid = $script:rifflo.Id; releaseStartedUtc = $script:rifflo.StartTime.ToUniversalTime().ToString('O')
         }
         Save-Evidence 'run.json' $trial
-        $tokens = @{ shell = Get-Integrity $PID; rifflo = Get-Integrity $script:rifflo.Id; kugou = Get-Integrity $kg.Id }
+        $tokens = @{ shell = $shellToken; rifflo = Get-Integrity $script:rifflo.Id; kugou = $kugouToken }
+        Wait-Observation 'diagnostics from the isolated Rifflo process' { Get-LiveDiagnostics } { $true } | Out-Null
         $os = Get-CimInstance Win32_OperatingSystem
         Save-Evidence 'environment.json' @{
             os = $os.Caption; build = $os.BuildNumber; osArchitecture = $os.OSArchitecture
             releasePath = $script:exe; releaseSha256 = (Get-FileHash -LiteralPath $script:exe).Hash
             releaseDllSha256 = (Get-FileHash -LiteralPath (Join-Path (Split-Path $script:exe) 'Rifflo.dll')).Hash
-            releaseVersion = (Get-Item -LiteralPath $script:exe).VersionInfo.ProductVersion
+            releaseVersion = (Get-Item -LiteralPath $script:exe).VersionInfo.ProductVersion; releaseExecutionLevel = $executionLevel
             kugouPath = $kg.Path; kugouVersion = (Get-Item -LiteralPath $kg.Path).VersionInfo.ProductVersion
             edgeVersion = (Get-Item -LiteralPath $edgePath).VersionInfo.ProductVersion
             preferredSource = $preferredSource; tokens = $tokens
@@ -450,20 +472,29 @@ try {
             highRegionStartsAt = $highRegionStart; mixedVsPositiveHighRatioBelow = $isolationRatio
             maxMeanSessionInputRatio = $inputRatioLimit; silenceLeadSeconds = 15
         }
-        Add-Assertion 'Rifflo and real KuGou run at medium integrity in the interactive session' (
-            (Test-MediumToken $tokens.rifflo) -and (Test-MediumToken $tokens.kugou)
-        ) $tokens
-        $script:ownedProcesses.Clear()
+        $verifiedEnvironment = (Test-RiffloReleaseToken $tokens.rifflo $executionLevel) -and
+            $tokens.rifflo.sessionId -eq $kugouToken.sessionId -and $tokens.rifflo.userSid -eq $kugouToken.userSid -and
+            $tokens.rifflo.imagePath -ieq $script:exe
+        Add-Assertion 'Rifflo matches the selected release and its execution level while KuGou runs at medium integrity in the same session' `
+            $verifiedEnvironment $tokens
+        if ($verifiedEnvironment) { $script:ownedProcesses.Clear() }
     } else {
         $trial = Read-JsonSnapshot $manifestPath
         if (!$trial) { throw 'Run the Start phase first.' }
         $script:diagPath = Join-Path $trial.tempDirectory 'diagnostics.json'
         $script:rifflo = Get-Process -Id $trial.releasePid -ErrorAction SilentlyContinue
-        if ($script:rifflo -and ($script:rifflo.Path -ine $trial.releasePath -or
-            $script:rifflo.StartTime.ToUniversalTime() -ne ([DateTime]$trial.releaseStartedUtc).ToUniversalTime())) {
+        if ($script:rifflo -and $script:rifflo.StartTime.ToUniversalTime() -ne ([DateTime]$trial.releaseStartedUtc).ToUniversalTime()) {
             $script:rifflo = $null
         }
-        if ($Phase -ne 'Finish') {
+        if ($script:rifflo) {
+            $releaseToken = Get-Integrity $script:rifflo.Id
+            if ($releaseToken.imagePath -ine $trial.releasePath) { $script:rifflo = $null }
+        }
+        if ($Phase -eq 'Finish') {
+            if ($script:rifflo -and $releaseToken.elevated -and !$shellElevated) {
+                throw 'Run Finish from an elevated PowerShell 7 window while the isolated Rifflo process is running, or exit that tray instance before running Finish again.'
+            }
+        } else {
             if (!$script:rifflo) { throw 'The Rifflo process from Start is no longer alive.' }
             $envRecorded = Read-JsonSnapshot (Join-Path $EvidenceDirectory 'environment.json')
             if ((Get-FileHash -LiteralPath (Join-Path (Split-Path $trial.releasePath) 'Rifflo.dll')).Hash -ne $envRecorded.releaseDllSha256) {
@@ -520,7 +551,8 @@ try {
             Save-DynamicSong 'restarted KuGou song' $samples $track.title
             Add-Assertion 'same Rifflo process matches a different normally restarted medium-integrity KuGou PID' (
                 $match.targetProcessId -ne $previousMatch.targetProcessId -and
-                $match.targetCreatedAt -ne $previousMatch.targetCreatedAt -and (Test-MediumToken $token)
+                $match.targetCreatedAt -ne $previousMatch.targetCreatedAt -and (Test-MediumToken $token) -and
+                $token.sessionId -eq $script:rifflo.SessionId
             ) @{ previous = $previousMatch; current = $match; token = $token }
         }
         'Isolation' { Invoke-IsolationTrial }

@@ -55,6 +55,7 @@ internal sealed class AppController : IDisposable
     private bool _saveSucceeded = true;
     private bool _mediaFailed;
     private bool _audioFailed;
+    private bool _overlaysClosing;
     private bool _disposed;
 
     public AppController(App application, string trayName, string? testMediaPrefix, SettingsStore store)
@@ -92,6 +93,8 @@ internal sealed class AppController : IDisposable
         _preview.PositionDragged += PositionDragged;
         _real.PositionInvalidated += ResetPosition;
         _preview.PositionInvalidated += ResetPosition;
+        _real.Closed += (_, _) => _overlaysClosing = true;
+        _preview.Closed += (_, _) => _overlaysClosing = true;
         _media.PreferredSource = _settings.PreferredSource;
         ApplyAppearance();
         ApplyPosition();
@@ -195,6 +198,7 @@ internal sealed class AppController : IDisposable
     {
         if (_disposed)
             return false;
+        _application.SignalInstanceExit();
         _disposed = true;
         _eventTrace?.Write(new { Kind = "AppStopping", StopwatchTimestamp = Stopwatch.GetTimestamp() });
         SetSpectrumFramesRunning(false);
@@ -350,7 +354,7 @@ internal sealed class AppController : IDisposable
 
     private void Refresh()
     {
-        if (_disposed)
+        if (_disposed || _overlaysClosing)
             return;
 
         var now = Stopwatch.GetTimestamp();

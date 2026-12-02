@@ -21,5 +21,6 @@
     <EmbeddedResource Include="../../src/Rifflo/Obs/OfflineWorker.js" LogicalName="Rifflo.Obs.OfflineWorker.js" />
     <Compile Include="../../src/Rifflo/Settings/AppSettings.cs" Link="AppSettings.cs" />
     <Compile Include="../../src/Rifflo/Settings/SettingsStore.cs" Link="SettingsStore.cs" />
+    <Compile Include="../../src/Rifflo/Settings/SourceOption.cs" Link="SourceOption.cs" />
   </ItemGroup>
 </Project>
