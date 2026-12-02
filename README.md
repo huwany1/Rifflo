@@ -6,11 +6,13 @@ Rifflo 是 Windows 11 x64 上的透明歌曲悬浮窗。播放音乐时，歌名
 
 ## 快速开始
 
-1. 下载 Windows 11 x64 便携包。[下载 Rifflo 0.1.2 ZIP](https://github.com/huwany1/Rifflo/releases/download/v0.1.2/Rifflo-0.1.2-win-x64.zip)
-2. 选择“解压到当前文件夹”，解压工具会自动创建 `Rifflo-0.1.2-win-x64` 文件夹。打开它，双击 `Rifflo.exe` 即可启动。程序自带 .NET 桌面运行时。
+1. 下载 Windows 11 x64 便携包。[下载 Rifflo 1.0.0 ZIP](https://github.com/huwany1/Rifflo/releases/download/v1.0.0/Rifflo-1.0.0-win-x64.zip)
+2. 选择“解压到当前文件夹”，解压工具会自动创建 `Rifflo-1.0.0-win-x64` 文件夹。打开它，双击 `Rifflo.exe`，按 Windows 提示授予管理员权限。程序自带 .NET 桌面运行时。
 3. 在播放器里播放一首歌，悬浮窗默认出现在主屏左下角。双击系统托盘里的 Rifflo 图标可打开设置，即使没有播放音乐，也能预览外观。
 
-其他版本和文件校验值可在 [GitHub Releases](https://github.com/huwany1/Rifflo/releases) 查看。
+升级时，先通过托盘菜单退出旧版，再打开新目录里的 `Rifflo.exe`。新版本会继续使用原来的设置。
+
+可下载 [SHA-256 校验文件](https://github.com/huwany1/Rifflo/releases/download/v1.0.0/Rifflo-1.0.0-win-x64.zip.sha256)，也可在 [GitHub Releases](https://github.com/huwany1/Rifflo/releases) 查看其他版本。
 
 ## 调整悬浮窗
 
@@ -30,11 +32,9 @@ Rifflo 从 Windows 系统媒体会话读取歌曲信息。播放器需要向系�
 
 ## 在 OBS 中显示透明歌名和频谱
 
-使用包含 OBS 浏览器源的构建。前文下载链接指向此前发布的 0.1.2，可按下文从源码构建当前版本。
-
 1. 双击 `Rifflo.exe`。从系统托盘打开 **Rifflo 设置**，勾选 **启用 OBS 浏览器源**，点击 **复制地址**。
 2. 在 OBS Studio 的 **来源 → 添加 → 浏览器** 新建来源。保持 **本地文件** 关闭，把地址粘贴到 **URL**，设宽 **640**、高 **128**，确认后将它移到游戏或图片来源上方。保留浏览器源的默认透明 CSS。
-3. 在播放器中播放音乐。OBS 会在游戏或图片上叠加歌名和频谱。连接在本机完成，音频沿用 OBS 原有来源。下次开播先启动 Rifflo，再启动 OBS，继续使用同一个来源。
+3. 在播放器中播放音乐。OBS 会在游戏或图片上叠加歌名和频谱。连接在本机完成，音频沿用 OBS 原有来源。下次开播可以继续使用保存好的浏览器来源。
 
 在 Rifflo 托盘菜单的 **悬浮窗动画帧率** 选择 30 或 60 帧。对应地，在 OBS 浏览器源属性中启用 **自定义帧率** 并填入同一值，在 **设置 → 视频** 也设为同一帧率。
 
@@ -44,11 +44,9 @@ Rifflo 从 Windows 系统媒体会话读取歌曲信息。播放器需要向系�
 | 大小或清晰度不一致 | 核对浏览器源是 **640 × 128**，右键来源选择 **变换 → 重置变换**，再将它放到整数坐标，保持裁剪为 0、缩放和画布输出为 1:1。检查原尺寸输出截图。Windows 缩放 125% 时，桌面上的 100 DIP 对应 125 个物理像素，OBS 源帧仍按 96 DPI 生成。 |
 | Rifflo 重启后仍空白 | 确认 Rifflo 中的 OBS 服务已启动。在原 OBS 浏览器源的属性里点击 **刷新当前页面缓存**，继续使用保存好的来源。 |
 
-## 在抖音直播伴侣中显示歌名
+## 在抖音直播伴侣中显示歌名和频谱
 
-以下步骤适用于包含独立直播输出的构建。上方的 0.1.2 下载是此前发布的版本，可按下文从源码构建当前版本。
-
-1. 双击当前构建的 `Rifflo.exe`，按 Windows 的 UAC 提示授予管理员权限。在托盘菜单或设置中勾选**启用直播输出**。此开关默认关闭，并会记住上次选择。播放器尚未启动时，直播输出会显示「等待播放」。
+1. 启动 Rifflo，在托盘菜单或设置中勾选**启用直播输出**。此开关默认关闭，并会记住上次选择。播放器尚未启动时，直播输出会显示「等待播放」。
 2. 在直播伴侣中打开**添加素材 → 窗口捕获**，选择 **Rifflo 直播输出**，放在游戏或图片上方。已有旧版素材时，在原素材设置中改选窗口。直播输出画幅固定为 **640 × 128 像素**，首次改选后检查文字和频谱的位置与缩放。
 3. 使用直播伴侣 13.3.5 时，关闭「兼容性捕获：可能采集到窗口附近画面」。本机实测，关闭该选项后透明底显示全黑。可在 Rifflo 的**直播输出底色**选**纯绿 #00FF00**，再在同一素材的**绿幕抠图**中选相同颜色。如果文字或频谱接近绿色，可把两边一起改为品红 `#FF00FF` 或蓝色 `#0000FF`。以预览中能同时看清直播背景、文字边缘和细谱柱为准。 [窗口捕获指南](https://streamingtool.douyin.com/docs/guide_window)
 
@@ -87,11 +85,12 @@ dotnet publish $project -c Release -r win-x64 --self-contained true --no-restore
 
 ### 运行检查
 
-在仓库根目录运行以下检查，分别验证播放器选择与音频处理、窗口定位、悬浮窗布局与滚动。
+在仓库根目录运行以下检查，分别验证播放器选择与音频处理、媒体会话恢复、窗口定位、悬浮窗布局与滚动。
 
 ```powershell
 dotnet restore .\tests\Rifflo.CoreChecks\Rifflo.CoreChecks.csproj --locked-mode
 dotnet run --project .\tests\Rifflo.CoreChecks -c Release --no-restore
+dotnet run --project .\tests\Rifflo.MediaChecks -c Release
 dotnet run --project .\tests\Rifflo.PlacementChecks -c Release
 dotnet run --project .\tests\Rifflo.OverlayChecks -c Release
 ```
