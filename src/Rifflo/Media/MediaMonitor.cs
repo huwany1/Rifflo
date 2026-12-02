@@ -16,13 +16,14 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     private const int MaximumConnectionRetryDelay = 5000;
     private const int MaximumPendingActivations = 2;
     private const int MaximumMetadataCancellations = 4;
-    private const int MaximumRetiredMetadataReads = 2;
+    private const int MaximumPendingMetadataReads = 2;
     private const int InitialMetadataRetryDelay = 500;
     private const int MaximumMetadataRetryDelay = 5000;
     private const int InitialPlaybackRetryDelay = 250;
     private const int MaximumPlaybackRetryDelay = 5000;
     private static readonly TimeSpan PlaybackReadGrace = TimeSpan.FromMilliseconds(TrackState.TransitionMilliseconds);
     private static readonly long BrowserProbeLifetime = Stopwatch.Frequency * 2;
+    private static readonly long BrowserProbeTimeout = Stopwatch.Frequency * 5;
     private static readonly TimeSpan ActivationTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan MetadataDisplayTimeout = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan MetadataReadTimeout = TimeSpan.FromSeconds(5);
@@ -37,18 +38,17 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     private readonly CancellationTokenSource lifetime = new();
     private readonly Dictionary<MediaSession, Session> sessions = [];
     private readonly PlaybackTransition transition = new();
+    private readonly BrowserProbeSlot[] browserProbeSlots = [new(), new()];
     private SessionManager? manager;
     private Task? worker;
     private Timer? transitionTimer;
     private Timer? browserProbeTimer;
-    private WindowsNowPlayingEdge? browserProbe;
+    private BrowserProbeAttempt? browserProbeAttempt;
     private Session? browserSession;
     private MediaSession? browserHandle;
     private BrowserMediaOwner? browserOwner;
     private EdgeNowPlaying? browserPlayback;
-    private long browserProbeVersion;
     private long nextBrowserProbeAt;
-    private bool browserProbePending;
     private int ordinaryEdgeSessionCount;
     private int activeMetadataCancellations;
     private string? browserOwnerProbeStatus;
@@ -265,6 +265,10 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             if (sessions.TryGetValue(handle, out var tracked))
             {
                 tracked.Source = source;
+                if (!tracked.PlaybackSubscribed && SubscribePlayback(tracked))
+                    RefreshPlayback(tracked, observedAt);
+                if (!tracked.MetadataSubscribed && SubscribeMetadata(tracked))
+                    ReadMetadata(tracked);
                 continue;
             }
 
@@ -285,8 +289,8 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             session ??= new Session(handle, ++nextId, source);
 
             sessions.Add(handle, session);
-            IgnoreWinRtFailure(() => handle.PlaybackInfoChanged += PlaybackInfoChanged);
-            IgnoreWinRtFailure(() => handle.MediaPropertiesChanged += MediaPropertiesChanged);
+            SubscribePlayback(session);
+            SubscribeMetadata(session);
             RefreshPlayback(session, observedAt);
 
             // A previously closed wrapper gives no evidence that the old title still applies.
@@ -300,6 +304,12 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         RefreshCurrent();
         PublishSelection(observedAt);
     }
+
+    private bool SubscribePlayback(Session session) =>
+        session.PlaybackSubscribed = TryWinRtAction(() => session.Handle.PlaybackInfoChanged += PlaybackInfoChanged);
+
+    private bool SubscribeMetadata(Session session) =>
+        session.MetadataSubscribed = TryWinRtAction(() => session.Handle.MediaPropertiesChanged += MediaPropertiesChanged);
 
     private void PublishSources()
     {
@@ -455,41 +465,70 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
 
         var generation = session.Generation.Begin();
         CancelMetadata(session);
+        session.MetadataReads.RemoveAll(static read => read.IsCompleted);
+        if (session.MetadataReads.Count >= MaximumPendingMetadataReads)
+        {
+            // Multiple notifications while the provider is busy need only one read of the latest properties.
+            session.MetadataRefreshPending |= !retry;
+            return;
+        }
+
+        session.MetadataRefreshPending = false;
         try
         {
-            session.Pending = session.Handle.TryGetMediaPropertiesAsync();
-            _ = ReadMetadataAsync(session, generation, session.Pending);
+            var pending = new MetadataRead(session.Handle.TryGetMediaPropertiesAsync());
+            session.Pending = pending;
+            var response = pending.Operation.AsTask();
+            pending.Response = response;
+            session.MetadataReads.Add(pending);
+            session.MetadataReadsLifetime ??= CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            _ = ReadMetadataAsync(session, generation, pending, response, session.MetadataReadsLifetime.Token);
         }
         catch (Exception error)
         {
             Debug.WriteLine(error);
-            PostTimed(observedAt => FailMetadata(session, generation, observedAt));
+            PostTimed(observedAt => FailMetadata(session, generation, observedAt, cancelPending: true));
         }
     }
 
-    private async Task ReadMetadataAsync(Session session, long generation,
-        IAsyncOperation<GlobalSystemMediaTransportControlsSessionMediaProperties> pending)
+    private async Task ReadMetadataAsync(Session session, long generation, MetadataRead pending,
+        Task<GlobalSystemMediaTransportControlsSessionMediaProperties> response, CancellationToken token)
     {
-        Task<GlobalSystemMediaTransportControlsSessionMediaProperties>? read = null;
         try
         {
-            read = pending.AsTask();
-            var properties = await read.WaitAsync(MetadataReadTimeout, lifetime.Token).ConfigureAwait(false);
+            var properties = await response.WaitAsync(MetadataReadTimeout, token).ConfigureAwait(false);
             var title = properties?.Title?.Trim() ?? "";
             var artist = properties?.Artist?.Trim() ?? "";
             var album = properties?.AlbumTitle?.Trim() ?? "";
             var number = properties?.TrackNumber ?? 0;
             PostTimed(observedAt => CompleteMetadata(session, generation, title, artist, album, number, observedAt));
         }
-        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
-        catch (TimeoutException) when (read is { IsCompleted: false })
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (TimeoutException) when (!response.IsCompleted)
         {
-            PostTimed(observedAt => FailMetadata(session, generation, observedAt, read));
+            PostTimed(observedAt => FailMetadata(session, generation, observedAt, cancelPending: true));
+            // Keep the slot occupied until the provider returns, even when its result no longer applies.
+            try { await response.WaitAsync(token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception error) { Debug.WriteLine(error); }
         }
         catch (Exception error)
         {
             Debug.WriteLine(error);
             PostTimed(observedAt => FailMetadata(session, generation, observedAt));
+        }
+        finally
+        {
+            Post(() =>
+            {
+                if (token.IsCancellationRequested || !session.MetadataReads.Remove(pending))
+                    return;
+
+                if (session.MetadataRefreshPending)
+                    ReadMetadata(session);
+                else
+                    ScheduleMetadataRetry(session);
+            });
         }
     }
 
@@ -526,22 +565,15 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         PublishSelection(observedAt);
     }
 
-    private void FailMetadata(Session session, long generation, long observedAt, Task? timedOut = null)
+    private void FailMetadata(Session session, long generation, long observedAt, bool cancelPending = false)
     {
         if (!IsCurrentMetadata(session, generation))
             return;
 
-        if (timedOut is null)
-            session.Pending = null;
-        else
-        {
+        if (cancelPending)
             CancelMetadata(session);
-            if (session.RetiredMetadataReads.Add(timedOut))
-            {
-                session.RetiredMetadataLifetime ??= new CancellationTokenSource();
-                _ = ObserveRetiredMetadataAsync(session, timedOut, session.RetiredMetadataLifetime.Token);
-            }
-        }
+        else
+            session.Pending = null;
 
         session.MetadataReadFailed = true;
         ScheduleMetadataRetry(session);
@@ -551,7 +583,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     private void ScheduleMetadataRetry(Session session)
     {
         if (!session.MetadataReadFailed || session.State != PlayState.Playing || session.Pending is not null ||
-            session.MetadataRetryTimer is not null || session.RetiredMetadataReads.Count >= MaximumRetiredMetadataReads)
+            session.MetadataRetryTimer is not null || session.MetadataReads.Count >= MaximumPendingMetadataReads)
             return;
 
         Timer? retry = null;
@@ -562,20 +594,6 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         }), null, session.MetadataRetryDelay, Timeout.Infinite);
         session.MetadataRetryTimer = retry;
         session.MetadataRetryDelay = Math.Min(session.MetadataRetryDelay * 2, MaximumMetadataRetryDelay);
-    }
-
-    private async Task ObserveRetiredMetadataAsync(Session session, Task read, CancellationToken token)
-    {
-        // A provider may leave timed-out calls pending after cancellation. Wait for capacity
-        // to return before issuing further automatic attempts, and never apply these results.
-        try { await read.WaitAsync(token).ConfigureAwait(false); }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
-        catch (Exception error) { Debug.WriteLine(error); }
-        Post(() =>
-        {
-            if (session.RetiredMetadataReads.Remove(read))
-                ScheduleMetadataRetry(session);
-        });
     }
 
     private static void StopMetadataRetry(Session session)
@@ -614,7 +632,8 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             {
                 SessionId = session.Id,
                 AudioEligible = MediaSelection.CanIdentifyAudio(candidate with { State = PlayState.Playing }, candidates) &&
-                    (!AudioSourceMatcher.IsGenericEdgeSource(session.Source) || ordinaryEdgeSessionCount == 1),
+                    (!AudioSourceMatcher.IsGenericEdgeSource(session.Source) ||
+                        (ordinaryEdgeSessionCount == 1 && session.PlaybackFailureSince is null)),
                 AudioCompetition = MediaSelection.FindAudioCompetition(candidate, candidates),
                 CaptionRevision = session.CaptionIdentity.Revision,
                 BrowserOwner = owned is not null ? browserOwner : null,
@@ -636,6 +655,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         var unavailable = session is null || !AudioSourceMatcher.IsGenericEdgeSource(session.Source) ? null
             : ordinaryEdgeSessionCount != 1 ? "MultiplePublicEdgeSessions"
             : session.Id != currentId ? "PublicEdgeSessionNotCurrent"
+            : session.PlaybackFailureSince is not null ? "PublicEdgePlaybackUnavailable"
             : session.State != PlayState.Playing || session.MetadataPendingSince is not null || session.Title.Length == 0
                 ? "PublicEdgeMetadataNotCurrent"
             : !WindowsNowPlayingEdge.IsAvailable ? "UnsupportedNowPlayingVersion"
@@ -659,63 +679,72 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             InvalidateBrowserOwner();
             browserSession = session;
             browserHandle = session.Handle;
+            browserOwnerProbeStatus = null;
         }
 
         browserProbeTimer ??= new Timer(_ => PostTimed(PublishSelection), null, BrowserProbeInterval, BrowserProbeInterval);
         if (browserOwner is { IsCurrent: false })
         {
-            InvalidateBrowserOwner();
+            RevokeBrowserOwner();
             browserOwnerProbeStatus = "NowPlayingEvidenceExpired";
         }
-        if (browserProbePending || Environment.TickCount64 < nextBrowserProbeAt)
+        if (browserProbeAttempt is { } pending)
+        {
+            if (Stopwatch.GetTimestamp() - pending.StartedAt < BrowserProbeTimeout)
+                return;
+
+            browserProbeAttempt = null;
+            browserOwnerProbeStatus = "NowPlayingProbeTimedOut";
+        }
+        if (Environment.TickCount64 < nextBrowserProbeAt)
             return;
+
+        var slot = browserProbeSlots.FirstOrDefault(static slot => slot.IsAvailable);
+        if (slot is null)
+        {
+            browserOwnerProbeStatus ??= "NowPlayingProbesBusy";
+            return;
+        }
 
         nextBrowserProbeAt = Environment.TickCount64 + BrowserProbeInterval;
         if (!PublicBrowserSelectionIsCurrent(session, session.Handle))
         {
-            InvalidateBrowserOwner();
+            RevokeBrowserOwner();
             browserOwnerProbeStatus = "PublicEdgeSelectionChanged";
             return;
         }
 
-        browserProbePending = true;
         browserOwnerProbeStatus ??= "NowPlayingProbePending";
-        browserProbe ??= new WindowsNowPlayingEdge();
-        _ = ProbeBrowserOwnerAsync(browserProbe, session, session.Handle, browserProbeVersion, Stopwatch.GetTimestamp());
+        var startedAt = Stopwatch.GetTimestamp();
+        var attempt = new BrowserProbeAttempt(slot.Start(session.Source, lifetime.Token), startedAt);
+        browserProbeAttempt = attempt;
+        _ = ObserveBrowserProbeAsync(attempt, session, session.Handle);
     }
 
-    private async Task ProbeBrowserOwnerAsync(WindowsNowPlayingEdge probe, Session session, MediaSession handle,
-        long version, long startedAt)
+    private async Task ObserveBrowserProbeAsync(BrowserProbeAttempt attempt, Session session, MediaSession handle)
     {
-        EdgeNowPlaying? result = null;
-        string? failure = null;
-        try { result = await Task.Run(() => probe.Read(session.Source), lifetime.Token).ConfigureAwait(false); }
-        catch (OperationCanceledException) { }
-        catch (Exception error)
-        {
-            Debug.WriteLine(error);
-            failure = "NowPlayingProbeFailed";
-        }
+        BrowserProbeResult result;
+        try { result = await attempt.Read.WaitAsync(lifetime.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { return; }
 
         PostTimed(observedAt =>
         {
-            browserProbePending = false;
-            if (browserProbeVersion != version || !ReferenceEquals(browserSession, session) ||
-                !Equals(browserHandle, handle))
-            {
-                PublishSelection(observedAt);
+            if (!ReferenceEquals(browserProbeAttempt, attempt))
                 return;
-            }
 
-            long expiresAt = startedAt + BrowserProbeLifetime;
-            failure ??= result is null ? probe.LastProbeStatus
-                : Stopwatch.GetTimestamp() >= expiresAt ? "NowPlayingEvidenceExpired"
+            browserProbeAttempt = null;
+            long now = Stopwatch.GetTimestamp();
+            long expiresAt = attempt.StartedAt + BrowserProbeLifetime;
+            var playback = result.Playback;
+            var failure = now - attempt.StartedAt >= BrowserProbeTimeout ? "NowPlayingProbeTimedOut"
+                : playback is null ? result.Status
+                : now >= expiresAt ? "NowPlayingEvidenceExpired"
                 : !PublicBrowserSelectionIsCurrent(session, handle) ? "PublicEdgeSelectionChanged"
-                : result.Title != session.Title || result.Artist != session.Artist ? "PublicEdgeMetadataDiffers"
+                : playback.Title != session.Title || playback.Artist != session.Artist ? "PublicEdgeMetadataDiffers"
                 : null;
-            if (failure is not null || result is not { } playback)
+            if (failure is not null || playback is null)
             {
-                InvalidateBrowserOwner();
+                RevokeBrowserOwner();
                 browserOwnerProbeStatus = failure;
                 nextBrowserProbeAt = Environment.TickCount64 + BrowserProbeInterval;
             }
@@ -727,14 +756,14 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
                     owner.CreatedAt != playback.CreatedAt || owner.WindowHandle != playback.WindowHandle ||
                     !string.Equals(owner.ImagePath, playback.ImagePath, StringComparison.OrdinalIgnoreCase))
                 {
-                    InvalidateBrowserOwner();
+                    RevokeBrowserOwner();
                     browserOwner = new(playback.ProcessId, playback.CreatedAt, playback.WindowHandle, playback.ImagePath);
                     nextBrowserProbeAt = Environment.TickCount64 + BrowserProbeInterval;
                 }
 
                 browserOwner.Renew(expiresAt);
                 browserPlayback = playback;
-                browserOwnerProbeStatus = probe.LastProbeStatus;
+                browserOwnerProbeStatus = result.Status;
             }
             PublishSelection(observedAt);
         });
@@ -776,11 +805,41 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
 
     private void InvalidateBrowserOwner()
     {
-        browserProbeVersion++;
+        // Leave the native slot occupied until its synchronous call returns.
+        browserProbeAttempt = null;
+        RevokeBrowserOwner();
+        nextBrowserProbeAt = 0;
+    }
+
+    private void RevokeBrowserOwner()
+    {
         browserOwner?.Revoke();
         browserOwner = null;
         browserPlayback = null;
-        nextBrowserProbeAt = 0;
+    }
+
+    private sealed record BrowserProbeAttempt(Task<BrowserProbeResult> Read, long StartedAt);
+    private readonly record struct BrowserProbeResult(EdgeNowPlaying? Playback, string Status);
+
+    private sealed class BrowserProbeSlot
+    {
+        private readonly WindowsNowPlayingEdge probe = new();
+        private Task<BrowserProbeResult>? read;
+
+        public bool IsAvailable => read is not { IsCompleted: false };
+
+        public Task<BrowserProbeResult> Start(string source, CancellationToken token) =>
+            read = Task.Run(() => Read(source), token);
+
+        private BrowserProbeResult Read(string source)
+        {
+            try { return new(probe.Read(source), probe.LastProbeStatus); }
+            catch (Exception error)
+            {
+                Debug.WriteLine(error);
+                return new(null, "NowPlayingProbeFailed");
+            }
+        }
     }
 
     private void ScheduleTransition(long generation)
@@ -802,10 +861,10 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         if (!transition.Current.IsTransition || transition.Generation != generation)
             return;
 
-        if (transition.Expire(observedAt, generation) is { } expired)
+        if (transition.Expire(observedAt, generation) is not null)
         {
             StopTransitionTimer();
-            Publish(expired);
+            PublishSelection(observedAt);
         }
         else
             ScheduleTransition(generation);
@@ -822,16 +881,21 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
 
     private void Unsubscribe(Session session)
     {
-        IgnoreWinRtFailure(() => session.Handle.PlaybackInfoChanged -= PlaybackInfoChanged);
-        IgnoreWinRtFailure(() => session.Handle.MediaPropertiesChanged -= MediaPropertiesChanged);
+        if (session.PlaybackSubscribed)
+            IgnoreWinRtFailure(() => session.Handle.PlaybackInfoChanged -= PlaybackInfoChanged);
+        if (session.MetadataSubscribed)
+            IgnoreWinRtFailure(() => session.Handle.MediaPropertiesChanged -= MediaPropertiesChanged);
+        session.PlaybackSubscribed = session.MetadataSubscribed = false;
         ResetPlaybackRetry(session);
         CancelMetadata(session);
+        session.MetadataCancellation = null;
         StopMetadataRetry(session);
         StopMetadataDisplayExpiry(session);
-        session.RetiredMetadataLifetime?.Cancel();
-        session.RetiredMetadataLifetime?.Dispose();
-        session.RetiredMetadataLifetime = null;
-        session.RetiredMetadataReads.Clear();
+        session.MetadataReadsLifetime?.Cancel();
+        session.MetadataReadsLifetime?.Dispose();
+        session.MetadataReadsLifetime = null;
+        session.MetadataReads.Clear();
+        session.MetadataRefreshPending = false;
         session.MetadataReadFailed = false;
     }
 
@@ -839,25 +903,44 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     {
         var pending = session.Pending;
         session.Pending = null;
-        // The reader owns all starts. A blocked provider can occupy one slot, and
-        // retired generations are ignored even when their cancellation is skipped.
-        if (pending is null || Volatile.Read(ref session.MetadataCancellationRunning) ||
-            Volatile.Read(ref activeMetadataCancellations) >= MaximumMetadataCancellations)
+        if (pending is null || pending.IsCompleted)
             return;
 
-        Volatile.Write(ref session.MetadataCancellationRunning, true);
-        Interlocked.Increment(ref activeMetadataCancellations);
+        pending.CancellationRequested = true;
+        StartMetadataCancellation(session, pending);
+    }
+
+    private void StartMetadataCancellation(Session session, MetadataRead pending)
+    {
+        if (session.MetadataCancellation is not null || activeMetadataCancellations >= MaximumMetadataCancellations)
+            return;
+
+        pending.CancellationRequested = false;
+        session.MetadataCancellation = pending;
+        activeMetadataCancellations++;
         _ = CancelMetadataAsync(session, pending);
     }
 
-    private async Task CancelMetadataAsync(Session session,
-        IAsyncOperation<GlobalSystemMediaTransportControlsSessionMediaProperties> pending)
+    private async Task CancelMetadataAsync(Session session, MetadataRead pending)
     {
-        try { await CancelOperation(pending).ConfigureAwait(false); }
+        try { await CancelOperation(pending.Operation).ConfigureAwait(false); }
         finally
         {
-            Interlocked.Decrement(ref activeMetadataCancellations);
-            Volatile.Write(ref session.MetadataCancellationRunning, false);
+            Post(() =>
+            {
+                activeMetadataCancellations--;
+                if (ReferenceEquals(session.MetadataCancellation, pending))
+                    session.MetadataCancellation = null;
+                foreach (var tracked in sessions.Values)
+                {
+                    if (activeMetadataCancellations >= MaximumMetadataCancellations)
+                        break;
+
+                    // Only unfinished reads can wait for cancellation. Current reads were never requested.
+                    if (tracked.MetadataReads.Find(static read => read.CancellationRequested && !read.IsCompleted) is { } retired)
+                        StartMetadataCancellation(tracked, retired);
+                }
+            });
         }
     }
 
@@ -897,10 +980,20 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         }
     }
 
-    private static void IgnoreWinRtFailure(Action action)
+    private static void IgnoreWinRtFailure(Action action) => TryWinRtAction(action);
+
+    private static bool TryWinRtAction(Action action)
     {
-        try { action(); }
-        catch (Exception error) { Debug.WriteLine(error); }
+        try
+        {
+            action();
+            return true;
+        }
+        catch (Exception error)
+        {
+            Debug.WriteLine(error);
+            return false;
+        }
     }
 
     private void Post(Action update)
@@ -937,11 +1030,21 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
 
     private sealed class SessionManagerReadException(Exception inner) : Exception("Could not read the media session manager.", inner);
 
+    private sealed class MetadataRead(IAsyncOperation<GlobalSystemMediaTransportControlsSessionMediaProperties> operation)
+    {
+        public IAsyncOperation<GlobalSystemMediaTransportControlsSessionMediaProperties> Operation { get; } = operation;
+        public Task? Response { get; set; }
+        public bool IsCompleted => Response?.IsCompleted == true;
+        public bool CancellationRequested { get; set; }
+    }
+
     private sealed class Session(MediaSession handle, long id, string source)
     {
         public MediaSession Handle { get; set; } = handle;
         public long Id { get; } = id;
         public string Source { get; set; } = source;
+        public bool PlaybackSubscribed { get; set; }
+        public bool MetadataSubscribed { get; set; }
         public PlayState State { get; set; }
         public long? PlaybackFailureSince { get; set; }
         public Timer? PlaybackRetryTimer { get; set; }
@@ -949,17 +1052,18 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         public string Title { get; set; } = "";
         public string Artist { get; set; } = "";
         public (string Title, string Artist) LastCaption { get; set; } = ("", "");
-        public IAsyncOperation<GlobalSystemMediaTransportControlsSessionMediaProperties>? Pending { get; set; }
+        public MetadataRead? Pending { get; set; }
         public long? MetadataPendingSince { get; set; }
         public Timer? MetadataDisplayTimer { get; set; }
         public Timer? MetadataRetryTimer { get; set; }
         public int MetadataRetryDelay { get; set; } = InitialMetadataRetryDelay;
-        public HashSet<Task> RetiredMetadataReads { get; } = [];
-        public CancellationTokenSource? RetiredMetadataLifetime { get; set; }
+        public List<MetadataRead> MetadataReads { get; } = [];
+        public CancellationTokenSource? MetadataReadsLifetime { get; set; }
+        public bool MetadataRefreshPending { get; set; }
         public bool MetadataReadFailed { get; set; }
         public MetadataGeneration Generation;
         public CaptionTrackIdentity CaptionIdentity;
-        public bool MetadataCancellationRunning;
+        public MetadataRead? MetadataCancellation { get; set; }
 
         public MediaCandidate Candidate => new(Id, Source, State, Title.Length != 0);
     }

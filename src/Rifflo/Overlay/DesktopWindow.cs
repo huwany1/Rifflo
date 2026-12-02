@@ -22,6 +22,7 @@ internal static class DesktopWindow
     private const uint MoveWithoutActivation = 0x0010;
     private const uint FrameChanged = 0x0020;
     private const uint DefaultToPrimary = 1;
+    private const uint DefaultToNearest = 2;
     private const uint GetDeviceInterfaceName = 1;
     private const int ActiveMonitor = 1;
     private const int SwapButton = 23;
@@ -87,9 +88,14 @@ internal static class DesktopWindow
     internal static void Move(nint window, int x, int y) =>
         SetWindowPos(window, 0, x, y, 0, 0, KeepSize | KeepOrder | MoveWithoutActivation);
 
+    internal static void MoveAndResize(nint window, int x, int y, int width, int height) =>
+        SetWindowPos(window, 0, x, y, width, height, KeepOrder | MoveWithoutActivation);
+
     internal static bool IsPrimaryButtonDown() => GetAsyncKeyState(GetSystemMetrics(SwapButton) == 0 ? LeftButton : RightButton) < 0;
 
     internal static nint MonitorAt(Point position) => MonitorFromPoint(position, 0);
+
+    internal static nint MonitorForWindow(nint window) => MonitorFromWindow(window, DefaultToNearest);
 
     internal static Rect? FindDisplayBoundsForFrame(int width, int height)
     {
@@ -219,6 +225,9 @@ internal static class DesktopWindow
 
     [DllImport("user32.dll")]
     private static extern nint MonitorFromPoint(Point point, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern nint MonitorFromWindow(nint window, uint flags);
 
     private delegate bool MonitorEnumerator(nint monitor, nint dc, ref Rect bounds, nint parameter);
 

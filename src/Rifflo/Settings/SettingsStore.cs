@@ -65,7 +65,7 @@ public sealed class SettingsStore(string path)
             using var file = File.OpenRead(_path);
             return JsonSerializer.Deserialize<AppSettings>(file, Json)?.Normalize() ?? AppSettings.Defaults;
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException or JsonException)
         {
             return AppSettings.Defaults;
         }
@@ -76,12 +76,14 @@ public sealed class SettingsStore(string path)
         if (Path.GetDirectoryName(_path) is not { } directory || Path.EndsInDirectorySeparator(_path))
             return false;
 
-        var temporary = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var temporary = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".tmp");
+        var createdTemporary = false;
         try
         {
             Directory.CreateDirectory(directory);
             using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
+                createdTemporary = true;
                 JsonSerializer.Serialize(file, settings.Normalize(), Json);
                 file.Flush(flushToDisk: true);
             }
@@ -90,8 +92,11 @@ public sealed class SettingsStore(string path)
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            try { File.Delete(temporary); }
-            catch (Exception cleanupError) when (cleanupError is IOException or UnauthorizedAccessException) { }
+            if (createdTemporary)
+            {
+                try { File.Delete(temporary); }
+                catch (Exception cleanupError) when (cleanupError is IOException or UnauthorizedAccessException) { }
+            }
             return false;
         }
     }

@@ -129,6 +129,15 @@ public static class RiffloVerificationNative
         return windows.ToArray();
     }
 
+    public static bool RequestWindowClose(long window, uint processId)
+    {
+        const uint Close = 0x0010;
+        const uint AbortIfHung = 0x0002;
+        var hwnd = new IntPtr(window);
+        return GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == processId &&
+            SendMessageTimeout(hwnd, Close, IntPtr.Zero, IntPtr.Zero, AbortIfHung, 2000, out _) != IntPtr.Zero;
+    }
+
     public static int RequestWpfSessionEnd(uint processId)
     {
         if (processId == 0)
@@ -439,6 +448,8 @@ public static class RiffloVerificationNative
     [DllImport("kernel32.dll")] private static extern bool FreeLibrary(IntPtr module);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
     [DllImport("user32.dll", EntryPoint = "PostMessageW")] private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")] private static extern IntPtr SendMessageTimeout(
+        IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll")] private static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, EnumMonitorsProc callback, IntPtr parameter);
     [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")] private static extern bool GetMonitorInfo(IntPtr monitor, ref NativeMonitorInfo info);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool EnumDisplaySettings(string device, int mode, ref DisplayMode settings);

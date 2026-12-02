@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Rifflo.Obs;
 using Rifflo.Overlay;
 using Forms = System.Windows.Forms;
@@ -12,26 +13,50 @@ namespace Rifflo.Settings;
 
 internal partial class SettingsWindow : Window
 {
+    private const int EnterSizeMove = 0x0231;
+    private const int ExitSizeMove = 0x0232;
+    private const int SetWorkArea = 0x002F;
+
+    private readonly double _minimumWidth;
+    private readonly double _minimumHeight;
     private AppSettings _settings = AppSettings.Defaults;
     private string[] _sources = [];
     private bool _synchronizing = true;
     private bool _closingForExit;
+    private nint _handle;
+    private nint _workAreaMonitor;
+    private bool _sizeMoveActive;
+    private bool _fitAfterSizeMove;
+    private bool _workAreaFitQueued;
 
     public SettingsWindow()
     {
         InitializeComponent();
         ObsBrowserSourceUrl.Text = ObsBrowserSource.Url;
+        _minimumWidth = MinWidth;
+        _minimumHeight = MinHeight;
         var targetArea = DesktopWindow.GetCursorPos(out var cursor) ? DesktopWindow.FindWorkArea(cursor) : null;
-        if ((targetArea ?? DesktopWindow.FindPrimaryWorkArea()) is { } workArea)
+        if ((targetArea ?? DesktopWindow.FindPrimaryWorkArea()) is { } workArea && HasSize(workArea))
         {
-            var scale = 96d / workArea.Dpi;
-            var availableWidth = (workArea.Right - workArea.Left) * scale;
-            var availableHeight = (workArea.Bottom - workArea.Top) * scale;
-            MinWidth = Math.Min(MinWidth, availableWidth);
-            MinHeight = Math.Min(MinHeight, availableHeight);
-            Width = Math.Min(Width, availableWidth);
-            Height = Math.Min(Height, availableHeight);
+            SetSizeLimits(workArea);
+            Width = Math.Min(Width, workArea.WidthDip);
+            Height = Math.Min(Height, WorkAreaHeightDip(workArea));
         }
+        SourceInitialized += (_, _) =>
+        {
+            _handle = new WindowInteropHelper(this).Handle;
+            HwndSource.FromHwnd(_handle).AddHook(WindowMessage);
+            QueueWorkAreaFit();
+        };
+        Closed += (_, _) => _handle = 0;
+        IsVisibleChanged += (_, _) => QueueWorkAreaFit();
+        StateChanged += (_, _) => QueueWorkAreaFit();
+        DpiChanged += (_, _) => QueueWorkAreaFit();
+        LocationChanged += (_, _) =>
+        {
+            if (_handle != 0 && DesktopWindow.MonitorForWindow(_handle) != _workAreaMonitor)
+                QueueWorkAreaFit();
+        };
         _synchronizing = false;
     }
 
@@ -101,6 +126,79 @@ internal partial class SettingsWindow : Window
             Hide();
         }
         base.OnClosing(args);
+    }
+
+    private nint WindowMessage(nint window, int message, nint wParam, nint lParam, ref bool handled)
+    {
+        switch (message)
+        {
+            case EnterSizeMove:
+                _sizeMoveActive = true;
+                break;
+            case ExitSizeMove:
+                _sizeMoveActive = false;
+                if (_fitAfterSizeMove)
+                {
+                    _fitAfterSizeMove = false;
+                    QueueWorkAreaFit();
+                }
+                break;
+            case DesktopWindow.DisplayChange:
+            case DesktopWindow.SettingChange when wParam == SetWorkArea:
+                QueueWorkAreaFit();
+                break;
+        }
+        return 0;
+    }
+
+    private void QueueWorkAreaFit()
+    {
+        if (_sizeMoveActive)
+        {
+            _fitAfterSizeMove = true;
+            return;
+        }
+        if (_workAreaFitQueued || Dispatcher.HasShutdownStarted)
+            return;
+        _workAreaFitQueued = true;
+        // Wait for WPF to apply the native move and DPI changes before reading the HWND rectangle.
+        Dispatcher.InvokeAsync(FitToCurrentWorkArea, DispatcherPriority.Loaded);
+    }
+
+    private void FitToCurrentWorkArea()
+    {
+        _workAreaFitQueued = false;
+        if (_sizeMoveActive)
+        {
+            _fitAfterSizeMove = true;
+            return;
+        }
+        if (_handle == 0 || !IsVisible || WindowState != WindowState.Normal)
+            return;
+
+        var monitor = DesktopWindow.MonitorForWindow(_handle);
+        if ((DesktopWindow.GetWorkArea(monitor) ?? DesktopWindow.FindPrimaryWorkArea()) is not { } area
+            || !HasSize(area) || !DesktopWindow.GetWindowRect(_handle, out var bounds))
+            return;
+
+        _workAreaMonitor = monitor;
+        SetSizeLimits(area);
+        var width = Math.Min(bounds.Width, area.Right - area.Left);
+        var height = Math.Min(bounds.Height, area.Bottom - area.Top);
+        var left = Math.Clamp(bounds.Left, area.Left, area.Right - width);
+        var top = Math.Clamp(bounds.Top, area.Top, area.Bottom - height);
+        if (left != bounds.Left || top != bounds.Top || width != bounds.Width || height != bounds.Height)
+            DesktopWindow.MoveAndResize(_handle, left, top, width, height);
+    }
+
+    private static bool HasSize(WorkArea area) => area.Right > area.Left && area.Bottom > area.Top;
+
+    private static double WorkAreaHeightDip(WorkArea area) => (area.Bottom - area.Top) * 96d / area.Dpi;
+
+    private void SetSizeLimits(WorkArea area)
+    {
+        MinWidth = Math.Min(_minimumWidth, area.WidthDip);
+        MinHeight = Math.Min(_minimumHeight, WorkAreaHeightDip(area));
     }
 
     private void PopulateSources()

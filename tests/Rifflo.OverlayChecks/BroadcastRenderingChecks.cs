@@ -14,6 +14,7 @@ internal static class BroadcastRenderingChecks
     private const int Green = 0x00FF00;
     private const int Magenta = 0xFF00FF;
     private const int SpectrumStart = 185;
+    private const int Close = 0x0010;
     private const int Print = 0x0317;
     private const int PrintClient = 0x0318;
     private const int ClientArea = 0x0004;
@@ -203,6 +204,12 @@ internal static class BroadcastRenderingChecks
         Require(transparent.CaptionPixels > 20 && transparent.SpectrumPixels > 10 &&
             transparent.PartiallyTransparentPixels > 0,
             "The Alpha buffer must preserve the antialiased foreground and clear the unused canvas.");
+        SendMessage(handle, Close, 0, 0);
+        Require(IsWindowVisible(handle), "A close message must keep the capture window available while output is enabled.");
+        output.SetPlayback(BroadcastPlayback.Playing, "Next track after close request", "Another artist", "player", 3);
+        Capture();
+        Require(Inspect(0).CaptionHash != transparent.CaptionHash,
+            "The same capture window must present new transparent pixels after a close request.");
         Require(DesktopWindow.GetWindowRect(handle, out var finalBounds) &&
             IsWindowVisible(handle) && output.Handle == handle && identity == BroadcastCaptureWindowChecks.CheckIdentity(handle) &&
             initialBounds.Left == finalBounds.Left && initialBounds.Top == finalBounds.Top,
@@ -213,6 +220,9 @@ internal static class BroadcastRenderingChecks
         Console.WriteLine("Broadcast rendering checks passed: native client pixels, keyed RGB and per-pixel Alpha, static pause, stable anchor and HWND.");
         CheckPrintPaths();
         CheckMaximumAppearance();
+        output.SetShown(false);
+        Require(output.Handle == 0 && !DesktopWindow.GetWindowRect(handle, out _),
+            "Disabling output must destroy the capture window even after a close request.");
 
         void Capture()
         {

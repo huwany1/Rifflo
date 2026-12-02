@@ -136,6 +136,82 @@ internal static class AudioMonitorChecks
         await WaitFor(() => monitor.CaptureStatus.State == AudioCaptureState.Live);
     }
 
+    public static async Task VolumeChangesAndMute()
+    {
+        var fixture = new Fixture();
+        await using var monitor = fixture.CreateMonitor(timing: Timing with { IdentityInterval = 15_000 });
+        var track = new TrackState("First", "Playing track", "", PlayState.Playing) { SessionId = 1 };
+        var initial = await Play(fixture, monitor, track, Tone(115, SpectrumAnalyzer.Size));
+        var late = initial.CaptureCallback()!;
+        var high = Tone(4500, SpectrumAnalyzer.Size);
+        var packets = monitor.PacketCount;
+        var windows = monitor.FftCount;
+        var levels = new float[AudioMonitor.BandCount];
+        monitor.ReadBands(levels, 1);
+        var endpointMute = new AudioMuteState(() => fixture.LastSource.Changed());
+        var sessionMute = new AudioMuteState(() => fixture.LastSource.Changed());
+        endpointMute.Initialize(false);
+        sessionMute.Initialize(false);
+
+        for (int index = 0; index < 24; index++)
+        {
+            var volume = (index + 1) / 24f;
+            endpointMute.Notify(volume, false);
+            sessionMute.Notify(1 - index / 24f, false);
+            initial.Emit(high);
+            await Task.Delay(25);
+        }
+
+        monitor.ReadBands(levels, 1);
+        Check(monitor.CaptureStatus.State == AudioCaptureState.Live && fixture.Created == 1 &&
+            monitor.PacketCount == packets + 24 && monitor.FftCount > windows &&
+            levels.Skip(AudioMonitor.BandCount / 2).Max() > levels.Take(AudioMonitor.BandCount / 2).Max(),
+            "Continuous nonzero endpoint and session volume adjustments preserve live packets and new FFT bands.");
+
+        fixture.Match = _ => new(MatchState.Muted, MatchBasis.ExactIdentity, MatchReason.MutedSession);
+        sessionMute.Notify(0, false);
+        var beforeMute = monitor.PacketCount;
+        late(high, false, false, Stopwatch.GetTimestamp());
+        Check(monitor.PacketCount == beforeMute, "A volume change to zero rejects samples from the old recorder immediately.");
+        await WaitFor(() => monitor.CaptureStatus is { State: AudioCaptureState.Muted, Recording: false });
+        await initial.Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        fixture.Match = _ => Matched(First);
+        sessionMute.Notify(0.5f, false);
+        await WaitFor(() => monitor.CaptureStatus.Recording && fixture.Created == 2);
+        var restored = fixture.LastRecorder;
+        late(high, false, false, Stopwatch.GetTimestamp());
+        Check(monitor.PacketCount == beforeMute, "Unmuting cannot reauthorize a callback from the retired recorder.");
+        restored.Emit(high);
+        await WaitFor(() => monitor.CaptureStatus.State == AudioCaptureState.Live);
+
+        fixture.Match = _ => new(MatchState.Muted, MatchBasis.ExactIdentity, MatchReason.MutedSession);
+        endpointMute.Notify(0.8f, true);
+        await WaitFor(() => monitor.CaptureStatus is { State: AudioCaptureState.Muted, Recording: false });
+        await restored.Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        fixture.Match = _ => Matched(First);
+        endpointMute.Notify(0.8f, false);
+        await WaitFor(() => monitor.CaptureStatus.Recording && fixture.Created == 3);
+        fixture.LastRecorder.Emit(high);
+        await WaitFor(() => monitor.CaptureStatus.State == AudioCaptureState.Live);
+
+        int changes = 0;
+        var seedRace = new AudioMuteState(() => changes++);
+        seedRace.Notify(0, false);
+        seedRace.Initialize(false);
+        seedRace.Notify(0.5f, true);
+        Check(changes == 1, "A slower initial read does not overwrite an observed mute notification.");
+        seedRace.Notify(0.5f, false);
+        Check(changes == 2, "The first change back to audible remains observable after initial seeding.");
+
+        int concurrentChanges = 0;
+        var concurrentMute = new AudioMuteState(() => Interlocked.Increment(ref concurrentChanges));
+        concurrentMute.Initialize(false);
+        Parallel.For(0, 64, _ => concurrentMute.Notify(0.5f, true));
+        Check(concurrentChanges == 1, "Concurrent callbacks with the same effective mute only invalidate approval once.");
+    }
+
     public static async Task RenderTopologyNotifications()
     {
         var fixture = new Fixture();

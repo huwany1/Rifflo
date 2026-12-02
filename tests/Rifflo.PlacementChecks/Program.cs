@@ -2,6 +2,12 @@ using System.Runtime.InteropServices;
 using Rifflo.Overlay;
 using Rifflo.Settings;
 
+if (args is ["--instance-name", var profilePath])
+{
+    Console.WriteLine(SettingsInstanceIdentity.Get(Path.GetFullPath(profilePath), SettingsStore.DefaultPath).Name);
+    return;
+}
+
 var primary = new WorkArea(0, 0, 1920, 1040, 96, "primary");
 var offsetPrimary = new WorkArea(48, 64, 1920, 1030, 144, "primary");
 var second = new WorkArea(-2560, -180, 0, 1220, 192, "secondary");
@@ -71,6 +77,7 @@ if (OperatingSystem.IsWindows())
 
 var temporary = Directory.CreateTempSubdirectory("RiffloPlacement-");
 var settingsFile = Path.Combine(temporary.FullName, "settings.json");
+var longSettingsFile = Path.Combine(temporary.FullName, new string('s', 225) + ".json");
 try
 {
     File.WriteAllText(settingsFile, """{"opacity":0}""");
@@ -87,9 +94,41 @@ try
     if (!store.Save(moved) || store.Load() != moved)
         throw new InvalidOperationException("Saving from a drag did not persist the new position and monitor with the existing appearance.");
     Console.WriteLine("PASS  Legacy position loads and a new position round-trips with its monitor ID");
+
+    var missingDirectoryPath = Path.Combine(temporary.FullName, "missing", "settings.json");
+    if (new SettingsStore(missingDirectoryPath).Load() != AppSettings.Defaults)
+        throw new InvalidOperationException("A missing settings directory should use defaults.");
+
+    if (OperatingSystem.IsWindows())
+    {
+        using (File.Open(settingsFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            try
+            {
+                store.Load();
+                throw new InvalidOperationException("A sharing violation must not load defaults over the existing settings.");
+            }
+            catch (IOException error) when ((error.HResult & 0xFFFF) == 32) { }
+        }
+
+        if (store.Load() != moved)
+            throw new InvalidOperationException("Retry after the sharing violation did not load the existing settings.");
+        Console.WriteLine("PASS  A locked existing settings file reports read failure and can be retried without losing preferences");
+    }
+
+    File.WriteAllText(longSettingsFile, """{"fontSize":28}""");
+    var longNameStore = new SettingsStore(longSettingsFile);
+    var existing = longNameStore.Load();
+    if (existing.FontSize != 28)
+        throw new InvalidOperationException("The existing settings file with a long name could not be read.");
+    var edited = existing with { BarCount = 16 };
+    if (!longNameStore.Save(edited) || new SettingsStore(longSettingsFile).Load() != edited)
+        throw new InvalidOperationException("A valid long settings filename did not save and reload.");
+    Console.WriteLine("PASS  A valid long settings filename can be overwritten and reopened");
 }
 finally
 {
+    File.Delete(longSettingsFile);
     File.Delete(settingsFile);
     temporary.Delete();
 }

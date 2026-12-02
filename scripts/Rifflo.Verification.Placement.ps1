@@ -37,6 +37,14 @@ function Wait-SavedPlacement([object]$Window) {
     } 5
 }
 
+function Test-OverlayCloseRequest([object]$Window) {
+    $requested = [RiffloVerificationNative]::RequestWindowClose($Window.Hwnd, $script:rifflo.Id)
+    $after = Find-RiffloWindow $script:rifflo $Window.Title
+    Add-Assertion "$($Window.Title) keeps the same visible window after WM_CLOSE" (
+        $requested -and $null -ne $after -and $after.Hwnd -eq $Window.Hwnd
+    ) @{ before = $Window; after = $after; requested = $requested }
+}
+
 function Test-IdlePreviewPlacement([object]$Settings) {
     $title = 'Rifflo 外观预览'
     $before = Find-RiffloWindow $script:rifflo $title
@@ -51,9 +59,10 @@ function Test-IdlePreviewPlacement([object]$Settings) {
         $focusBefore -ne 0 -and $focusBefore -eq [RiffloVerificationNative]::KeyboardFocus() -and $null -ne $saved
     ) @{ before = $before; after = $after; saved = $saved; focus = $focusBefore }
     Invoke-Uia (Get-SettingControl $Settings 'DefaultPosition')
-    Wait-Observation 'reset returns the preview to its original default position' { Find-RiffloWindow $script:rifflo $title } {
+    $reset = Wait-Observation 'reset returns the preview to its original default position' { Find-RiffloWindow $script:rifflo $title } {
         param($w) $w.Bounds.Left -eq $before.Bounds.Left -and $w.Bounds.Top -eq $before.Bounds.Top
-    } 5 | Out-Null
+    } 5
+    Test-OverlayCloseRequest $reset
 }
 
 function Get-ClickCount([string]$Path) {
@@ -139,6 +148,7 @@ function Invoke-PlacementVerification([switch]$CrossMonitor) {
     Add-Assertion 'fresh overlay is layered, non-activating, and draggable by default' (
         ($overlay.ExtendedStyle -band 0x080800A0) -eq 0x08080080 -and !$initial.positionLocked
     ) $overlay
+    Test-OverlayCloseRequest $overlay
 
     $clickLog = Join-Path $script:tempDir 'placement-clicks.txt'
     $focusSurface = Start-ClickSurface $overlay 'dark' $clickLog

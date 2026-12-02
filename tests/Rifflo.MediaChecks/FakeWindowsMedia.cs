@@ -23,6 +23,7 @@ namespace Windows.Foundation
         public Action? OnCancel { get; init; }
         public int CancelCalls => Volatile.Read(ref cancelCalls);
         public void Complete(T result) => completion.SetResult(result);
+        public void TryComplete(T result) => completion.TrySetResult(result);
         public void Fail(Exception error) => completion.SetException(error);
 
         public void Cancel()
@@ -65,12 +66,16 @@ namespace Windows.Media.Control
     internal sealed class GlobalSystemMediaTransportControlsSession(string title, string? appId = "Fixture.Player")
     {
         private IAsyncOperation<Properties> operation = Operation<Properties>.Ready(new(title));
+        private Action<Session, PlaybackInfoChangedEventArgs>? playbackInfoChanged;
+        private Action<Session, MediaPropertiesChangedEventArgs>? mediaPropertiesChanged;
         private int sourceReads;
 
         public string? AppId { get; set; } = appId;
         public bool FailSourceRead { get; set; }
         public IAsyncOperation<Properties> InitialMetadata { init => operation = value; }
         public Action? BeforeReadMetadata { get; set; }
+        public Action? BeforeSubscribePlayback { get; set; }
+        public Action? BeforeSubscribeMetadata { get; set; }
         public PlaybackStatus Status { get; set; } = PlaybackStatus.Playing;
         public Func<GlobalSystemMediaTransportControlsSessionPlaybackInfo?>? ReadPlayback { get; set; }
         public int SourceReads => Volatile.Read(ref sourceReads);
@@ -84,10 +89,28 @@ namespace Windows.Media.Control
             }
         }
 
-        public event Action<Session, PlaybackInfoChangedEventArgs>? PlaybackInfoChanged;
-        public event Action<Session, MediaPropertiesChangedEventArgs>? MediaPropertiesChanged;
-        public int SubscriptionCount => (PlaybackInfoChanged?.GetInvocationList().Length ?? 0) +
-            (MediaPropertiesChanged?.GetInvocationList().Length ?? 0);
+        public event Action<Session, PlaybackInfoChangedEventArgs>? PlaybackInfoChanged
+        {
+            add
+            {
+                BeforeSubscribePlayback?.Invoke();
+                playbackInfoChanged += value;
+            }
+            remove => playbackInfoChanged -= value;
+        }
+
+        public event Action<Session, MediaPropertiesChangedEventArgs>? MediaPropertiesChanged
+        {
+            add
+            {
+                BeforeSubscribeMetadata?.Invoke();
+                mediaPropertiesChanged += value;
+            }
+            remove => mediaPropertiesChanged -= value;
+        }
+
+        public int SubscriptionCount => (playbackInfoChanged?.GetInvocationList().Length ?? 0) +
+            (mediaPropertiesChanged?.GetInvocationList().Length ?? 0);
         public GlobalSystemMediaTransportControlsSessionPlaybackInfo? GetPlaybackInfo() => ReadPlayback is { } read ? read() : new(Status);
         public IAsyncOperation<Properties> TryGetMediaPropertiesAsync()
         {
@@ -95,12 +118,12 @@ namespace Windows.Media.Control
             BeforeReadMetadata?.Invoke();
             return current;
         }
-        public void NotifyPlayback() => PlaybackInfoChanged?.Invoke(this, new());
+        public void NotifyPlayback() => playbackInfoChanged?.Invoke(this, new());
 
         public void ChangeMetadata(IAsyncOperation<Properties> next)
         {
             SetMetadata(next);
-            MediaPropertiesChanged?.Invoke(this, new());
+            mediaPropertiesChanged?.Invoke(this, new());
         }
 
         public void SetMetadata(IAsyncOperation<Properties> next) => Volatile.Write(ref operation, next);
@@ -135,9 +158,23 @@ namespace Rifflo.Media
 {
     internal sealed class WindowsNowPlayingEdge
     {
-        public static bool IsAvailable => false;
-        public string LastProbeStatus => "";
-        public EdgeNowPlaying? Read(string source) => null;
+        private static Func<WindowsNowPlayingEdge, string, (EdgeNowPlaying? Playback, string Status)>? readProvider;
+
+        public static Func<WindowsNowPlayingEdge, string, (EdgeNowPlaying? Playback, string Status)>? ReadProvider
+        {
+            get => Volatile.Read(ref readProvider);
+            set => Volatile.Write(ref readProvider, value);
+        }
+
+        public static bool IsAvailable => ReadProvider is not null;
+        public string LastProbeStatus { get; private set; } = "";
+
+        public EdgeNowPlaying? Read(string source)
+        {
+            var (playback, status) = ReadProvider?.Invoke(this, source) ?? (null, "UnsupportedNowPlayingVersion");
+            LastProbeStatus = status;
+            return playback;
+        }
     }
 
     internal sealed record EdgeNowPlaying(string Title, string Artist, uint ProcessId, long CreatedAt, nint WindowHandle, string ImagePath);

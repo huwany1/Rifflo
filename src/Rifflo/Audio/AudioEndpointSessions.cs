@@ -125,11 +125,12 @@ internal sealed class AudioEndpointSessions : IDisposable
         catch (Exception error) { Debug.WriteLine(error); }
     }
 
-    private sealed class DeviceSessions(MMDevice device, Action changed) : IDisposable, IAudioSessionEventsHandler
+    private sealed class DeviceSessions(MMDevice device, Action changed) : IDisposable
     {
         private readonly object pendingGate = new();
         private readonly Queue<AudioSessionControl> pending = [];
-        private readonly Dictionary<string, AudioSessionControl> sessions = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (AudioSessionControl Control, SessionEvents Events)> sessions = new(StringComparer.Ordinal);
+        private readonly AudioMuteState endpointMute = new(changed);
         public string EndpointId { get; } = device.ID;
         private AudioSessionManager? manager;
         private AudioEndpointVolume? endpointVolume;
@@ -174,8 +175,9 @@ internal sealed class AudioEndpointSessions : IDisposable
                     var id = session.GetSessionInstanceIdentifier;
                     if (!sessions.ContainsKey(id))
                     {
-                        session.RegisterEventClient(this);
-                        sessions.Add(id, session);
+                        var events = new SessionEvents(changed);
+                        session.RegisterEventClient(events);
+                        sessions.Add(id, (session, events));
                         return;
                     }
                 }
@@ -200,7 +202,8 @@ internal sealed class AudioEndpointSessions : IDisposable
 
             var expired = new List<string>();
             var deviceMuted = endpointVolume is not null && (endpointVolume.Mute || endpointVolume.MasterVolumeLevelScalar == 0);
-            foreach (var (id, session) in sessions)
+            endpointMute.Initialize(deviceMuted);
+            foreach (var (id, (session, events)) in sessions)
             {
                 try
                 {
@@ -213,7 +216,13 @@ internal sealed class AudioEndpointSessions : IDisposable
                     uint pid = session.GetProcessID;
                     if (pid != 0)
                     {
-                        bool muted = deviceMuted || session.SimpleAudioVolume.Mute || session.SimpleAudioVolume.Volume == 0;
+                        bool muted = deviceMuted;
+                        if (!deviceMuted)
+                        {
+                            var volume = session.SimpleAudioVolume;
+                            muted = volume.Mute || volume.Volume == 0;
+                            events.Mute.Initialize(muted);
+                        }
                         result.Add(new(pid, muted, EndpointId, includeLevels ? ReadPeak(session) : null));
                     }
                 }
@@ -222,7 +231,7 @@ internal sealed class AudioEndpointSessions : IDisposable
 
             foreach (var id in expired)
             {
-                DisposeSafely(sessions[id]);
+                DisposeSafely(sessions[id].Control);
                 sessions.Remove(id);
             }
         }
@@ -242,7 +251,7 @@ internal sealed class AudioEndpointSessions : IDisposable
                 manager.OnSessionCreated -= OnSessionCreated;
             if (endpointVolume is not null)
                 endpointVolume.OnVolumeNotification -= OnEndpointVolumeChanged;
-            foreach (var session in sessions.Values)
+            foreach (var (session, _) in sessions.Values)
                 DisposeSafely(session);
             sessions.Clear();
             while (pending.TryDequeue(out var session))
@@ -250,8 +259,14 @@ internal sealed class AudioEndpointSessions : IDisposable
             DisposeSafely(device);
         }
 
-        private void OnEndpointVolumeChanged(AudioVolumeNotificationData data) => changed();
-        public void OnVolumeChanged(float volume, bool isMuted) => changed();
+        private void OnEndpointVolumeChanged(AudioVolumeNotificationData data) =>
+            endpointMute.Notify(data.MasterVolume, data.Muted);
+    }
+
+    private sealed class SessionEvents(Action changed) : IAudioSessionEventsHandler
+    {
+        public AudioMuteState Mute { get; } = new(changed);
+        public void OnVolumeChanged(float volume, bool isMuted) => Mute.Notify(volume, isMuted);
         public void OnStateChanged(AudioSessionState state) => changed();
         public void OnSessionDisconnected(AudioSessionDisconnectReason reason) => changed();
         public void OnDisplayNameChanged(string displayName) { }

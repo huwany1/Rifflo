@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Net.Sockets;
 using System.Windows;
@@ -53,19 +54,20 @@ internal sealed class AppController : IDisposable
     private SpectrumPresentation _spectrum;
     private bool _needsSave;
     private bool _saveSucceeded = true;
+    private bool _confirmingQuit;
     private bool _mediaFailed;
     private bool _audioFailed;
     private bool _overlaysClosing;
     private bool _disposed;
 
-    public AppController(App application, string trayName, string? testMediaPrefix, SettingsStore store)
+    public AppController(App application, string trayName, string? testMediaPrefix, SettingsStore store, AppSettings settings)
     {
         _application = application;
         _store = store;
         _media = new MediaMonitor { TestSourcePrefix = testMediaPrefix };
         _audio = new AudioMonitor(collectDiagnostics: _diagnostics is not null || _eventTrace is not null,
             collectOwnershipEvidence: _diagnostics is not null);
-        _settings = _store.Load();
+        _settings = settings;
         _levels = new float[_settings.BarCount];
         _frames.SetFrameRate(_settings.AnimationFrameRate);
         var traceFrames = _diagnostics is not null && Environment.GetEnvironmentVariable("RIFFLO_FRAME_TRACE") == "1";
@@ -93,6 +95,8 @@ internal sealed class AppController : IDisposable
         _preview.PositionDragged += PositionDragged;
         _real.PositionInvalidated += ResetPosition;
         _preview.PositionInvalidated += ResetPosition;
+        _real.Closing += CancelOverlayClose;
+        _preview.Closing += CancelOverlayClose;
         _real.Closed += (_, _) => _overlaysClosing = true;
         _preview.Closed += (_, _) => _overlaysClosing = true;
         _media.PreferredSource = _settings.PreferredSource;
@@ -100,6 +104,13 @@ internal sealed class AppController : IDisposable
         ApplyPosition();
         if (_diagnostics is not null)
             _diagnosticTimer = MakeTimer(1000, WriteDiagnosticSnapshot);
+    }
+
+    private void CancelOverlayClose(object? sender, CancelEventArgs args)
+    {
+        // The tray controls visibility, and WPF ignores cancellation during application shutdown.
+        if (!_disposed)
+            args.Cancel = true;
     }
 
     public void Start()
@@ -154,6 +165,13 @@ internal sealed class AppController : IDisposable
 
     private async void Quit()
     {
+        if (_disposed || _confirmingQuit)
+            return;
+
+        SaveSettings();
+        if (_needsSave && !ConfirmUnsavedSettingsExit())
+            return;
+
         if (!StopInteraction())
             return;
 
@@ -180,6 +198,20 @@ internal sealed class AppController : IDisposable
                 catch (TimeoutException error) { Debug.WriteLine(error); }
             }
             _application.Shutdown();
+        }
+    }
+
+    private bool ConfirmUnsavedSettingsExit()
+    {
+        _confirmingQuit = true;
+        try
+        {
+            return MessageBox.Show("设置未保存。选择“确定”仍然退出，未保存的更改可能丢失。选择“取消”可继续尝试保存。",
+                "Rifflo", MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel) == MessageBoxResult.OK;
+        }
+        finally
+        {
+            _confirmingQuit = false;
         }
     }
 

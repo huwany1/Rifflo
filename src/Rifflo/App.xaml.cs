@@ -1,7 +1,5 @@
 using System.Diagnostics;
 using System.IO;
-using System.Security.Cryptography;
-using System.Text;
 using System.Windows;
 using Rifflo.Settings;
 
@@ -9,7 +7,6 @@ namespace Rifflo;
 
 public partial class App : Application
 {
-    private const string InstanceName = @"Local\Rifflo.ebb9f26fd18a4bf091d3933224eee542";
     private static readonly TimeSpan InstanceExitWait = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan InstanceExitPollInterval = TimeSpan.FromMilliseconds(100);
     private Mutex? _mutex;
@@ -31,7 +28,7 @@ public partial class App : Application
             return;
         }
 
-        var (instanceName, trayName) = GetInstanceIdentity(settingsPath);
+        var (instanceName, trayName) = SettingsInstanceIdentity.Get(settingsPath, SettingsStore.DefaultPath);
         _showSettings = new EventWaitHandle(false, EventResetMode.AutoReset, instanceName + ".Settings");
         _instanceExiting = new EventWaitHandle(false, EventResetMode.ManualReset, instanceName + ".Exiting");
         _mutex = new Mutex(initiallyOwned: true, instanceName, out _ownsMutex);
@@ -59,8 +56,16 @@ public partial class App : Application
         }
 
         _instanceExiting.Reset();
-        var testMediaPrefix = instanceName == InstanceName ? null : Environment.GetEnvironmentVariable("RIFFLO_TEST_MEDIA_PREFIX")?.Trim();
-        _controller = new AppController(this, trayName, testMediaPrefix, new SettingsStore(settingsPath));
+        var store = new SettingsStore(settingsPath);
+        var settings = LoadSettings(store);
+        if (settings is null)
+        {
+            Shutdown(1);
+            return;
+        }
+
+        var testMediaPrefix = instanceName == SettingsInstanceIdentity.DefaultName ? null : Environment.GetEnvironmentVariable("RIFFLO_TEST_MEDIA_PREFIX")?.Trim();
+        _controller = new AppController(this, trayName, testMediaPrefix, store, settings);
         _settingsWait = ThreadPool.RegisterWaitForSingleObject(_showSettings, (_, _) =>
         {
             if (!Dispatcher.HasShutdownStarted)
@@ -71,20 +76,25 @@ public partial class App : Application
 
     internal void SignalInstanceExit() => _instanceExiting?.Set();
 
+    private static AppSettings? LoadSettings(SettingsStore store)
+    {
+        while (true)
+        {
+            try { return store.Load(); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                var retry = MessageBox.Show($"无法读取 Rifflo 设置。\n{error.Message}\n\n请选择“确定”重试，或“取消”退出。",
+                    "Rifflo", MessageBoxButton.OKCancel, MessageBoxImage.Error, MessageBoxResult.Cancel);
+                if (retry != MessageBoxResult.OK)
+                    return null;
+            }
+        }
+    }
+
     private static bool TryAcquireInstance(Mutex mutex, TimeSpan timeout)
     {
         try { return mutex.WaitOne(timeout); }
         catch (AbandonedMutexException) { return true; }
-    }
-
-    private static (string InstanceName, string TrayName) GetInstanceIdentity(string path)
-    {
-        path = SettingsStore.InstanceIdentityPath(path);
-        if (string.Equals(path, SettingsStore.DefaultPath, StringComparison.OrdinalIgnoreCase))
-            return (InstanceName, "Rifflo");
-
-        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(path.ToUpperInvariant())));
-        return (InstanceName + "." + hash, $"Rifflo ({hash[..8]})");
     }
 
     protected override void OnExit(ExitEventArgs args)

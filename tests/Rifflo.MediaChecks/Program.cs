@@ -10,6 +10,13 @@ using PlaybackStatus = Windows.Media.Control.GlobalSystemMediaTransportControlsS
 
 var tests = new (string Name, Func<Task> Check)[]
 {
+    ("A replacement wrapper can cancel metadata while the old wrapper is blocked", CheckReplacementMetadataCancellation),
+    ("A session list change restores a missed playback subscription and state", () => CheckSessionSubscriptionRecovery(missedPlayback: true)),
+    ("A session list change restores a missed properties subscription and caption", () => CheckSessionSubscriptionRecovery(missedPlayback: false)),
+    ("Playback retention expiry selects an already paused current session", CheckTransitionExpiryReselects),
+    ("Metadata notifications share a read limit and recover the latest caption", () => CheckMetadataNotificationCapacity(MetadataNotificationEnd.Recover)),
+    ("Deferred metadata notifications cannot restart a disconnected session", () => CheckMetadataNotificationCapacity(MetadataNotificationEnd.Disconnect)),
+    ("Deferred metadata notifications cannot restart after disposal", () => CheckMetadataNotificationCapacity(MetadataNotificationEnd.Dispose)),
     ("A failed playback status read recovers without another Windows media event", CheckPlaybackReadRecovery),
     ("A prolonged playback status fault expires the old state and recovers", CheckPlaybackReadExpiry),
     ("Playback retries stop when the media session is replaced or the monitor is disposed", CheckPlaybackReadRemoval),
@@ -20,6 +27,7 @@ var tests = new (string Name, Func<Task> Check)[]
     ("Hung properties requests limit automatic retries until a request finishes", CheckMetadataRetryCapacity),
     ("Queued metadata events cannot supersede an expired display deadline", CheckQueuedMetadataDeadline),
     ("A previous display deadline cannot erase successfully recovered metadata", CheckRetiredMetadataDeadline),
+    ("A blocked cancellation is followed by the retired read that still needs cancellation", CheckDeferredMetadataCancellation),
     ("Blocked metadata cancellation is bounded while each player can publish new titles", CheckMetadataCancellationLimit),
     ("A pending media manager request times out and a new manager can start", CheckPendingStartupRecovery),
     ("Hung media activations and their cancellations share a bounded retry budget", CheckStartupActivationLimit),
@@ -39,7 +47,12 @@ var tests = new (string Name, Func<Task> Check)[]
     ("The first completed title can restore the session AUMID without a further event", CheckFirstTitleRecoversSource),
     ("A current-session change alone can restore a missing AUMID and select its wrapper", CheckCurrentChangeRecoversSource),
     ("Superseded metadata cannot read or publish a newly available AUMID", CheckObsoleteMetadataDoesNotRecoverSource),
-    ("A recovered Edge identity is counted with other Edge sessions and gates audio", CheckEdgeSourceRecovery)
+    ("A recovered Edge identity is counted with other Edge sessions and gates audio", CheckEdgeSourceRecovery),
+    ("A blocked Edge probe times out and a separate probe recovers ownership", EdgeProbeChecks.RecoverWithSpareSlot),
+    ("Two blocked Edge probes share capacity across selections and release it only on return", EdgeProbeChecks.BoundCallsAcrossSelections),
+    ("A slow Edge probe can warm its slot without publishing expired ownership", EdgeProbeChecks.RetryAfterExpiredEvidence),
+    ("An expired Edge owner cannot cancel its fresh renewal or survive a public playback failure", EdgeProbeChecks.RenewAndRevokeOwnership),
+    ("Public ambiguity and caption mismatches revoke Edge ownership until consistent evidence returns", EdgeProbeChecks.RejectInconsistentEvidence)
 };
 int failed = 0;
 foreach (var (name, check) in tests)
@@ -56,6 +69,108 @@ foreach (var (name, check) in tests)
     }
 }
 return failed == 0 ? 0 : 1;
+
+static async Task CheckSessionSubscriptionRecovery(bool missedPlayback)
+{
+    var session = new Session("Original track");
+    var marker = new Session("Marker track", "") { Status = PlaybackStatus.Paused };
+    int playbackSubscriptions = 0;
+    int metadataSubscriptions = 0;
+    int playbackReads = 0;
+    int metadataReads = 0;
+    session.BeforeSubscribePlayback = () =>
+    {
+        if (Interlocked.Increment(ref playbackSubscriptions) == 1 && missedPlayback)
+            throw new InvalidOperationException("Playback registration temporarily unavailable");
+    };
+    session.BeforeSubscribeMetadata = () =>
+    {
+        if (Interlocked.Increment(ref metadataSubscriptions) == 1 && !missedPlayback)
+            throw new InvalidOperationException("Properties registration temporarily unavailable");
+    };
+    session.ReadPlayback = () =>
+    {
+        Interlocked.Increment(ref playbackReads);
+        return new(session.Status);
+    };
+    session.BeforeReadMetadata = () => Interlocked.Increment(ref metadataReads);
+    await using var fixture = new Fixture(session, marker);
+    await fixture.Start();
+    await fixture.WaitFor(state => state.Title == "Original track");
+    Require(session.SubscriptionCount == 1, "A failed event registration leaves exactly one callback attached.");
+
+    if (missedPlayback)
+    {
+        session.Status = PlaybackStatus.Paused;
+        session.NotifyPlayback();
+    }
+    else
+        session.ChangeMetadata(Ready("Missed track"));
+
+    marker.AppId = "Marker.Player";
+    marker.NotifyPlayback();
+    await fixture.WaitFor(_ => fixture.Monitor.Sources.Contains("Marker.Player"));
+    Require(fixture.State is { State: PlayState.Playing, Title: "Original track" },
+        "The callback could not deliver the provider update while its registration was unavailable.");
+
+    fixture.SessionManager.NotifySessions();
+    if (missedPlayback)
+        await fixture.WaitFor(state => state is { State: PlayState.Paused, IsTransition: false });
+    else
+        await fixture.WaitFor(state => state.Title == "Missed track");
+
+    var newPlayer = new Session("New player", "New.Player") { Status = PlaybackStatus.Paused };
+    fixture.SessionManager.GetSessionList = () => [session, marker, newPlayer];
+    fixture.SessionManager.NotifySessions();
+    await fixture.WaitFor(_ => fixture.Monitor.Sources.Contains("New.Player"));
+    int expectedPlayback = missedPlayback ? 2 : 1;
+    int expectedMetadata = missedPlayback ? 1 : 2;
+    Require(session.SubscriptionCount == 2 && playbackSubscriptions == expectedPlayback && metadataSubscriptions == expectedMetadata &&
+        playbackReads == expectedPlayback && metadataReads == expectedMetadata,
+        "Recover only the missed callback and its snapshot; subsequent list changes leave healthy registrations alone.");
+
+    if (missedPlayback)
+    {
+        session.Status = PlaybackStatus.Playing;
+        session.NotifyPlayback();
+        await fixture.WaitFor(state => state.IsPlaying && state.Source == "Fixture.Player");
+        Require(playbackReads == expectedPlayback + 1, "The restored playback callback delivers exactly one update.");
+    }
+    else
+    {
+        session.ChangeMetadata(Ready("Later track"));
+        await fixture.WaitFor(state => state.Title == "Later track");
+        Require(metadataReads == expectedMetadata + 1, "The restored properties callback delivers exactly one update.");
+    }
+
+    await fixture.DisposeAsync();
+    Require(session.SubscriptionCount == 0, "Detaching removes both healthy callbacks.");
+}
+
+static async Task CheckTransitionExpiryReselects()
+{
+    var playing = new Session("Playing track", "Playing.Player");
+    var paused = new Session("Paused track", "Paused.Player") { Status = PlaybackStatus.Paused };
+    await using var fixture = new Fixture(playing, paused);
+    var held = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+    fixture.Monitor.Changed += state =>
+    {
+        if (state is { IsTransition: true, Source: "Playing.Player", Title: "Playing track" })
+            held.TrySetResult(state.ObservedAt);
+    };
+    await fixture.Start();
+    await fixture.WaitFor(state => state.IsPlaying && state.Source == "Playing.Player");
+
+    fixture.SessionManager.ChangeCurrent(paused);
+    playing.Status = PlaybackStatus.Stopped;
+    playing.NotifyPlayback();
+    var heldAt = await held.Task.WaitAsync(TimeSpan.FromSeconds(4));
+
+    await fixture.WaitFor(state => state is { IsTransition: false, Source: "Paused.Player", Title: "Paused track" });
+    Require(fixture.State is { State: PlayState.Paused, AudioEligible: false } &&
+        Stopwatch.GetElapsedTime(heldAt, fixture.State.ObservedAt) >= TimeSpan.FromMilliseconds(TrackState.TransitionMilliseconds),
+        "The time limit restores the normal selection even when Windows raises no further media events.");
+}
 
 static async Task CheckPendingStartupRecovery()
 {
@@ -585,6 +700,76 @@ static async Task CheckMetadataRetryCapacity()
     Require(reads == 3 && !fixture.ObservedObsoleteTrack, "Free a retry slot without publishing either retired result.");
 }
 
+static async Task CheckMetadataNotificationCapacity(MetadataNotificationEnd end)
+{
+    var selected = new Session("Original track");
+    var marker = new Session("Other track", "") { Status = PlaybackStatus.Paused };
+    var cancellationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var releaseCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var first = new Operation<Properties> { OnCancel = () =>
+    {
+        cancellationEntered.TrySetResult();
+        releaseCancellation.Task.GetAwaiter().GetResult();
+    } };
+    var second = new Operation<Properties>();
+    int reads = 0;
+    selected.BeforeReadMetadata = () => Interlocked.Increment(ref reads);
+    await using var fixture = new Fixture(selected, marker);
+    await fixture.Start();
+    await fixture.WaitFor(state => state.Title == "Original track");
+
+    try
+    {
+        selected.ChangeMetadata(first);
+        await first.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        selected.ChangeMetadata(second);
+        await cancellationEntered.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+
+        var latest = Ready("Latest track");
+        for (int update = 0; update < 10; update++)
+            selected.ChangeMetadata(latest);
+
+        marker.AppId = "Marker.Player";
+        marker.NotifyPlayback();
+        await fixture.WaitFor(_ => fixture.Monitor.Sources.Contains("Marker.Player"));
+        Require(reads == 3 && !latest.Started.Task.IsCompleted,
+            $"Two pending provider operations must stop new reads, but {reads - 1} notifications opened a read.");
+
+        if (end == MetadataNotificationEnd.Recover)
+        {
+            first.Complete(new("Obsolete track"));
+            await fixture.WaitFor(state => state is { Title: "Latest track", AudioEligible: true });
+            Require(reads == 4 && !fixture.ObservedObsoleteTrack,
+                "One free read slot retries the latest notification once even if cancellation is still blocked.");
+        }
+        else
+        {
+            if (end == MetadataNotificationEnd.Disconnect)
+            {
+                var replacement = new Session("Replacement track", "Replacement.Player");
+                fixture.SessionManager.GetSessionList = () => [replacement];
+                fixture.SessionManager.NotifySessions();
+                await fixture.WaitFor(state => state.Title == "Replacement track");
+            }
+            else
+                await fixture.DisposeAsync();
+
+            first.Complete(new("Obsolete track"));
+            second.Complete(new("Obsolete track"));
+            await Task.Delay(150);
+            Require(reads == 3 && !latest.Started.Task.IsCompleted && !fixture.ObservedObsoleteTrack,
+                "Releasing capacity cannot start a deferred read or publish data from a retired session.");
+        }
+    }
+    finally
+    {
+        releaseCancellation.TrySetResult();
+        first.TryComplete(new("Obsolete track"));
+        second.TryComplete(new("Obsolete track"));
+    }
+}
+
 static async Task CheckContinuousPendingMetadata()
 {
     await using var fixture = new Fixture(new("Original track"));
@@ -645,6 +830,7 @@ static async Task CheckQueuedMetadataDeadline()
             other.AppId = "Other.Player";
             other.NotifyPlayback();
         }
+        pending[index - 1].Complete(new("Obsolete track"));
         if (index + 1 < pending.Length)
             selected.ChangeMetadata(pending[index + 1]);
         if (index == 8)
@@ -670,7 +856,7 @@ static async Task CheckQueuedMetadataDeadline()
     finally
     {
         foreach (var operation in pending)
-            operation.Complete(new("Obsolete track"));
+            operation.TryComplete(new("Obsolete track"));
     }
 }
 
@@ -755,6 +941,116 @@ static async Task CheckHardTimeout()
     finally { unblockCancellation.TrySetResult(); }
 }
 
+static async Task CheckReplacementMetadataCancellation()
+{
+    var oldCancellationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var releaseOldCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var oldRead = new Operation<Properties> { OnCancel = () =>
+    {
+        oldCancellationEntered.TrySetResult();
+        releaseOldCancellation.Task.GetAwaiter().GetResult();
+    } };
+    Operation<Properties>? first = null;
+    first = new() { OnCancel = () => first!.TryComplete(new("Obsolete track")) };
+    Operation<Properties>? second = null;
+    second = new() { OnCancel = () => second!.TryComplete(new("Obsolete track")) };
+    var latest = Ready("Latest replacement track");
+    await using var fixture = new Fixture(new Session("Original track"));
+
+    try
+    {
+        await fixture.Start();
+        await fixture.WaitFor(state => state.Title == "Original track");
+        long sessionId = fixture.State.SessionId;
+        fixture.Session.ChangeMetadata(oldRead);
+        await oldRead.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+
+        var replacement = new Session("Replacement attached");
+        fixture.SessionManager.Current = replacement;
+        fixture.SessionManager.GetSessionList = () => [replacement];
+        fixture.SessionManager.NotifySessions();
+        await oldCancellationEntered.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        await fixture.WaitFor(state => state.Title == "Replacement attached");
+        Require(fixture.State.SessionId == sessionId, "A replacement wrapper for the same source kept the session identity.");
+
+        replacement.ChangeMetadata(first);
+        await first.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        replacement.ChangeMetadata(second);
+        await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        replacement.ChangeMetadata(latest);
+        Require(await Task.WhenAny(latest.Started.Task, Task.Delay(4000)) == latest.Started.Task,
+            $"The new wrapper should read while cancellation on the old wrapper is blocked. Replacement cancellations: {first.CancelCalls}/{second.CancelCalls}.");
+        await second.AsTask().WaitAsync(TimeSpan.FromSeconds(4));
+        await fixture.WaitFor(state => state.Title == "Latest replacement track");
+        Require(first.CancelCalls == 1 && second.CancelCalls == 1 && oldRead.CancelCalls == 1 && !fixture.ObservedObsoleteTrack,
+            "Both new cancellations run once and obsolete results do not affect the replacement wrapper.");
+    }
+    finally
+    {
+        releaseOldCancellation.TrySetResult();
+        oldRead.TryComplete(new("Obsolete track"));
+        first.TryComplete(new("Obsolete track"));
+        second.TryComplete(new("Obsolete track"));
+    }
+}
+
+static async Task CheckDeferredMetadataCancellation()
+{
+    var firstCancellationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var releaseFirstCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var first = new Operation<Properties> { OnCancel = () =>
+    {
+        firstCancellationEntered.TrySetResult();
+        releaseFirstCancellation.Task.GetAwaiter().GetResult();
+    } };
+    Operation<Properties>? second = null;
+    second = new() { OnCancel = () => second!.TryComplete(new("Obsolete track")) };
+    var latest = new Operation<Properties>();
+    var selected = new Session("Original track");
+    var marker = new Session("Other track", "") { Status = PlaybackStatus.Paused };
+    int reads = 0;
+    selected.BeforeReadMetadata = () => Interlocked.Increment(ref reads);
+    await using var fixture = new Fixture(selected, marker);
+
+    try
+    {
+        await fixture.Start();
+        await fixture.WaitFor(state => state.Title == "Original track");
+        selected.ChangeMetadata(first);
+        await first.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        selected.ChangeMetadata(second);
+        await firstCancellationEntered.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+
+        for (int update = 0; update < 8; update++)
+            selected.ChangeMetadata(latest);
+        marker.AppId = "Marker.Player";
+        marker.NotifyPlayback();
+        await fixture.WaitFor(_ => fixture.Monitor.Sources.Contains("Marker.Player"));
+        Require(reads == 3 && second.CancelCalls == 0 && !latest.Started.Task.IsCompleted,
+            "The second cancellation waits for the first and the pending notifications share the occupied read slots.");
+
+        releaseFirstCancellation.TrySetResult();
+        Require(await Task.WhenAny(latest.Started.Task, Task.Delay(4000)) == latest.Started.Task,
+            $"Cancel the second retired operation to unblock the deferred read. Second cancellation calls: {second.CancelCalls}.");
+        Require(second.CancelCalls == 1 && first.CancelCalls == 1 && reads == 4,
+            "Cancel the second retired operation once even though the first provider read is still pending.");
+
+        first.Complete(new("Obsolete track"));
+        latest.Complete(new("Latest track"));
+        await fixture.WaitFor(state => state.Title == "Latest track");
+        Require(latest.CancelCalls == 0 && reads == 4 && !fixture.ObservedObsoleteTrack,
+            "Release of retired operations does not cancel, repeat, or overwrite the current read.");
+    }
+    finally
+    {
+        releaseFirstCancellation.TrySetResult();
+        first.TryComplete(new("Obsolete track"));
+        second.TryComplete(new("Obsolete track"));
+        latest.TryComplete(new("Latest track"));
+    }
+}
+
 static async Task CheckMetadataCancellationLimit()
 {
     var players = Enumerable.Range(0, 5).Select(index => new Session($"Original {index}", $"Player.{index}")).ToArray();
@@ -781,14 +1077,18 @@ static async Task CheckMetadataCancellationLimit()
             await result.Entered.WaitAsync(TimeSpan.FromSeconds(4));
         }
 
-        var atCapacity = await Supersede(players[4], "Replacement at capacity", releaseOthers.Task);
+        var atCapacity = await Supersede(players[4], "Replacement at capacity", Task.CompletedTask, completeRead: false);
         await Task.Delay(250);
         Require(first.Operation.CancelCalls == 1 && repeated.All(operation => operation.CancelCalls == 0),
             "One session cannot queue up several blocked cancellations.");
         Require(atCapacity.Operation.CancelCalls == 0 && !fixture.ObservedObsoleteTrack,
-            "With four blocked cancellations, another player's replacement still arrives without queuing more cancellation.");
+            "With four blocked cancellations, another player's replacement still arrives before its deferred cancellation starts.");
 
         releaseFirst.TrySetResult();
+        await atCapacity.Entered.WaitAsync(TimeSpan.FromSeconds(4));
+        Require(atCapacity.Operation.CancelCalls == 1, "A released global slot runs another session's deferred cancellation.");
+        atCapacity.Operation.Complete(new("Obsolete track"));
+
         bool capacityRecovered = false;
         for (int update = 0; update < 5 && !capacityRecovered; update++)
         {
@@ -803,7 +1103,7 @@ static async Task CheckMetadataCancellationLimit()
         releaseOthers.TrySetResult();
     }
 
-    async Task<(Operation<Properties> Operation, Task Entered)> Supersede(Session player, string title, Task release)
+    async Task<(Operation<Properties> Operation, Task Entered)> Supersede(Session player, string title, Task release, bool completeRead = true)
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var operation = new Operation<Properties> { OnCancel = () =>
@@ -816,7 +1116,8 @@ static async Task CheckMetadataCancellationLimit()
         await operation.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
         player.ChangeMetadata(Ready(title));
         await fixture.WaitFor(state => state.Title == title);
-        operation.Complete(new("Obsolete track"));
+        if (completeRead)
+            operation.Complete(new("Obsolete track"));
         return (operation, entered.Task);
     }
 }
@@ -1036,3 +1337,5 @@ internal sealed class Fixture : IAsyncDisposable
 
     public ValueTask DisposeAsync() => Monitor.DisposeAsync();
 }
+
+internal enum MetadataNotificationEnd { Recover, Disconnect, Dispose }

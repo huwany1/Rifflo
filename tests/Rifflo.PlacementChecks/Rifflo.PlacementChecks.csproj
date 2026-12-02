@@ -9,6 +9,7 @@
     <Compile Include="../../src/Rifflo/Overlay/DesktopWindow.cs" Link="DesktopWindow.cs" />
     <Compile Include="../../src/Rifflo/Overlay/PlacementMath.cs" Link="PlacementMath.cs" />
     <Compile Include="../../src/Rifflo/Settings/AppSettings.cs" Link="AppSettings.cs" />
+    <Compile Include="../../src/Rifflo/Settings/SettingsInstanceIdentity.cs" Link="SettingsInstanceIdentity.cs" />
     <Compile Include="../../src/Rifflo/Settings/SettingsStore.cs" Link="SettingsStore.cs" />
   </ItemGroup>
 </Project>

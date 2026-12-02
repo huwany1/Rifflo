@@ -10,6 +10,7 @@
     <PackageReference Include="NAudio.Core" Version="[3.3.0]" />
     <Compile Include="../../src/Rifflo/Audio/AudioCaptureStatus.cs" Link="AudioCaptureStatus.cs" />
     <Compile Include="../../src/Rifflo/Audio/AudioMonitor.cs" Link="AudioMonitor.cs" />
+    <Compile Include="../../src/Rifflo/Audio/AudioMuteState.cs" Link="AudioMuteState.cs" />
     <Compile Include="../../src/Rifflo/Audio/AudioOwnershipEvidence.cs" Link="AudioOwnershipEvidence.cs" />
     <Compile Include="../../src/Rifflo/Audio/AudioSourceMatcher.cs" Link="AudioSourceMatcher.cs" />
     <Compile Include="../../src/Rifflo/Audio/SpectrumAnalyzer.cs" Link="SpectrumAnalyzer.cs" />

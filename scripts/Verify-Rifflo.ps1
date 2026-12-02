@@ -47,7 +47,11 @@ $script:assertions = [System.Collections.Generic.List[object]]::new()
 $script:tempDir = Join-Path ([IO.Path]::GetTempPath()) ('RiffloVerification-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $script:tempDir | Out-Null
 $settingsName = 'check-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
-$script:settingsPath = Join-Path $script:tempDir "$settingsName.json"
+$settingsDirectory = $script:tempDir
+if ($Mode -eq 'UI') {
+    $settingsDirectory = [IO.Directory]::CreateDirectory((Join-Path $script:tempDir 'profile')).FullName
+}
+$script:settingsPath = Join-Path $settingsDirectory "$settingsName.json"
 $script:diagPath = Join-Path $script:tempDir 'diagnostics.json'
 $script:exe = $script:publishedExe
 $script:rifflo = $null
@@ -413,6 +417,54 @@ function Test-ScaledSettings([object]$Settings) {
     $work = $monitor.Work
     $transform = $Settings.GetCurrentPattern([System.Windows.Automation.TransformPattern]::Pattern)
     $transform.Move(($work.Left + 80), ($work.Top + 80))
+    $otherWindow = Wait-Observation 'settings window enters the target scaled work area' {
+        Find-RiffloWindow $script:rifflo 'Rifflo 设置'
+    } { param($w) $w.Bounds.Left -ge $work.Left -and $w.Bounds.Left -lt $work.Right -and $w.Dpi -gt 0 }
+    if ($monitors.Count -gt 1) {
+        $primaryWork = ($monitors | Where-Object Primary | Select-Object -First 1).Work
+        $transform.Move(($primaryWork.Left + 80), ($primaryWork.Top + 30))
+        $primaryWindow = Wait-Observation 'settings window enters the primary work area' {
+            Find-RiffloWindow $script:rifflo 'Rifflo 设置'
+        } { param($w) $w.Bounds.Left -ge $primaryWork.Left -and $w.Bounds.Left -lt $primaryWork.Right -and $w.Dpi -gt 0 }
+        $source = [pscustomobject]@{ work = $primaryWork; dpi = $primaryWindow.Dpi }
+        $target = [pscustomobject]@{ work = $work; dpi = $otherWindow.Dpi }
+        $sourceHeight = ($source.work.Bottom - $source.work.Top) * 96.0 / $source.dpi
+        $targetHeight = ($target.work.Bottom - $target.work.Top) * 96.0 / $target.dpi
+        if ($sourceHeight -lt $targetHeight) {
+            $source, $target = $target, $source
+            $sourceHeight, $targetHeight = $targetHeight, $sourceHeight
+            $transform.Move(($source.work.Left + 80), ($source.work.Top + 30))
+        }
+        if ($sourceHeight - $targetHeight -ge 64) {
+            $largeHeight = [math]::Floor(($sourceHeight + $targetHeight) / 2 * $source.dpi / 96)
+            $largeWidth = [math]::Min(485 * $source.dpi / 96, $source.work.Right - $source.work.Left - 100)
+            $transform.Resize($largeWidth, $largeHeight)
+            $largeWindow = Wait-Observation 'settings is resized on the taller work area' {
+                Find-RiffloWindow $script:rifflo 'Rifflo 设置'
+            } { param($w) $w.Dpi -eq $source.dpi -and [math]::Abs($w.Bounds.Bottom - $w.Bounds.Top - $largeHeight) -le 2 }
+            $transform.Move(($target.work.Left + 80), ($target.work.Top + 30))
+            $fit = Wait-Observation 'settings and its reset button fit after moving to a smaller work area' {
+                $w = Find-RiffloWindow $script:rifflo 'Rifflo 设置'
+                $reset = (Get-SettingControl $Settings 'ResetDefaults').Current
+                [pscustomobject]@{ window = $w; button = $reset.BoundingRectangle; offscreen = $reset.IsOffscreen }
+            } {
+                param($state)
+                $b = $state.window.Bounds
+                $f = $state.button
+                $t = $target.work
+                $state.window.Dpi -eq $target.dpi -and !$state.offscreen -and !$f.IsEmpty -and
+                    $b.Left -ge $t.Left -and $b.Right -le $t.Right -and $b.Top -ge $t.Top -and $b.Bottom -le $t.Bottom -and
+                    $f.Left -ge $t.Left -and $f.Right -le $t.Right -and $f.Top -ge $t.Top -and $f.Bottom -le $t.Bottom
+            } 5
+            Add-Assertion 'moving settings to a smaller work area keeps the reset button accessible' $true `
+                @{ before = $largeWindow; after = $fit.window; button = $fit.button; work = $target.work }
+        } else {
+            Write-Host 'SKIP moving an oversized settings window requires work areas differing by at least 64 DIP in height.'
+        }
+    } else {
+        Write-Host 'SKIP moving an oversized settings window requires two monitors.'
+    }
+    $transform.Move(($work.Left + 80), ($work.Top + 80))
     $window = Wait-Observation 'settings window enters the target scaled work area' {
         Find-RiffloWindow $script:rifflo 'Rifflo 设置'
     } { param($w) $w.Bounds.Left -ge $work.Left -and $w.Bounds.Left -lt $work.Right -and $w.Dpi -gt 0 }
@@ -473,9 +525,16 @@ function Test-SettingsSaveRecovery([object]$Settings) {
 }
 
 function Start-RiffloAfterInstanceHandoff {
-    $path = [IO.Path]::GetFullPath($script:settingsPath).ToUpperInvariant()
-    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($path)))
-    $name = "Local\Rifflo.ebb9f26fd18a4bf091d3933224eee542.$hash"
+    $placementProject = Join-Path $repo 'tests\Rifflo.PlacementChecks\Rifflo.PlacementChecks.csproj'
+    $placementBuild = Join-Path $script:tempDir 'placement-build'
+    $name = & $localDotnet run --project $placementProject -c Release --artifacts-path $placementBuild --no-launch-profile --verbosity quiet -- --instance-name $script:settingsPath |
+        Select-Object -Last 1
+    if ($LASTEXITCODE -ne 0 -or $name -notmatch '^Local\\Rifflo\.[0-9A-Fa-f]+\.[0-9A-F]{64}$') {
+        throw 'Resolving the isolated verification profile mutex failed.'
+    }
+    $directPath = $script:settingsPath
+    $junction = Join-Path $script:tempDir 'profile-alias'
+    $null = New-Item -ItemType Junction -Path $junction -Target (Split-Path $directPath -Parent)
     $created = $false
     $previous = [Threading.Mutex]::new($true, $name, [ref]$created)
     $activation = $exiting = $null
@@ -484,7 +543,9 @@ function Start-RiffloAfterInstanceHandoff {
         $activation = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::AutoReset, "$name.Settings")
         $exiting = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, "$name.Exiting")
         $null = $exiting.Set()
-        $replacement = Start-Rifflo
+        $script:settingsPath = Join-Path $junction (Split-Path $directPath -Leaf)
+        try { $replacement = Start-Rifflo }
+        finally { $script:settingsPath = $directPath }
         if ($activation.WaitOne(2000) -or $replacement.HasExited) {
             throw 'Rifflo discarded the launch while the previous instance was exiting.'
         }
@@ -498,7 +559,7 @@ function Start-RiffloAfterInstanceHandoff {
     $ready = Wait-Diagnostics 'replacement starts with the previous instance final settings' {
         param($s) $s.processId -eq $replacement.Id -and $s.animationFrameRate -eq 60
     }
-    Add-Assertion 'a launch during exit waits for the previous instance and loads its final settings' $true `
+    Add-Assertion 'a launch through the profile junction waits for the previous instance and loads its final settings' $true `
         @{ replacementPid = $replacement.Id; frameRate = $ready.animationFrameRate }
     $replacement
 }
@@ -534,7 +595,7 @@ function Invoke-DesktopVerification {
     $settings = Get-ProductWindowRoot
     $preview = Wait-Diagnostics 'independent settings preview while idle' { param($s) !$s.visible -and $s.preview -and !$s.capturing }
     $oneInstance = $secondary.WaitForExit(5000) -and !$script:rifflo.HasExited -and $null -ne (Find-RiffloWindow $script:rifflo 'Rifflo 外观预览')
-    Add-Assertion 'second launch with the same test profile activates the existing settings and preview' $oneInstance `
+    Add-Assertion 'a second launch through the direct profile path activates the existing settings and preview' $oneInstance `
         @{ firstPid = $script:rifflo.Id; secondPid = $secondary.Id; preview = $preview.preview }
     $settingsWindow = Find-RiffloWindow $script:rifflo 'Rifflo 设置'
     $b = $settingsWindow.Bounds

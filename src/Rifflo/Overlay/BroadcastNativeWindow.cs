@@ -13,6 +13,7 @@ internal sealed class BroadcastNativeWindow : IDisposable
     private const uint BaseStyle = NoActivateStyle | TransparentStyle;
     private const int ExtendedStyle = -20;
     private const int Paint = 0x000F;
+    private const int Close = 0x0010;
     private const int EraseBackground = 0x0014;
     private const int WindowPositionChanging = 0x0046;
     private const int DpiChanged = 0x02E0;
@@ -209,6 +210,9 @@ internal sealed class BroadcastNativeWindow : IDisposable
                 return DesktopWindow.NoActivate;
             case DesktopWindow.HitTest:
                 return DesktopWindow.HitTransparent;
+            case Close:
+                // The broadcast setting owns this capture window's lifetime through Dispose.
+                return 0;
             case EraseBackground:
                 return 1;
             case Paint:
