@@ -46,10 +46,11 @@ def main():
     repeats = sum(a == b and a is not None for a, b in zip(frames, frames[1:]))
     max_hold = max(len(list(run)) for _, run in itertools.groupby(frames))
     steps = [(b - a) % 4096 for a, b in zip(visible, visible[1:])]
-    distinct_per_second = len(set(visible)) / window_seconds
+    distinct_markers = int(bool(visible)) + sum(0 < step <= 2048 for step in steps)
+    distinct_per_second = distinct_markers / window_seconds
     result = {
         "recorded_frames": len(frames), "seconds": window_seconds, "output_fps": args.fps,
-        "frames_without_marker": len(frames) - len(visible), "distinct_markers": len(set(visible)),
+        "frames_without_marker": len(frames) - len(visible), "distinct_markers": distinct_markers,
         "distinct_per_second": round(distinct_per_second, 3),
         "repeated_adjacent_frames_percent": round(repeats / len(frames) * 100, 3),
         "longest_held_or_blank_frame_run_milliseconds": round(max_hold * 1000 / args.fps, 3),

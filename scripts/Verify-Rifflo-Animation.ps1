@@ -1,7 +1,7 @@
 #requires -Version 7.4
 [CmdletBinding()]
 param(
-    [string]$PublishDirectory = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64-animation-verified'),
+    [string]$PublishDirectory = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64'),
     [string]$EvidenceDirectory,
     [ValidateRange(60, 1800)][int]$PhaseSeconds = 62,
     [ValidateRange(6, 30)][int]$ProbeSeconds,

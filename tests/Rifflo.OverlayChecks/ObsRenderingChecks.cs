@@ -127,6 +127,16 @@ internal static class ObsRenderingChecks
         Present(BroadcastPlayback.Playing, seconds: 3, revision: 2, artist: "Lin");
         var resumed = Present(BroadcastPlayback.Playing, seconds: 3.3, revision: 2, artist: "Lin");
         Require(resumed.AsSpan().SequenceEqual(playing), "Resuming with the same track and bands must restore its frame.");
+
+        Present(BroadcastPlayback.Paused, seconds: 3.4, revision: 2, artist: "");
+        var partialPause = Present(BroadcastPlayback.Paused, seconds: 3.6, revision: 2, artist: "");
+        var earlyResume = Present(BroadcastPlayback.Playing, seconds: 3.6, revision: 2, artist: "Lin", silent: true);
+        var silentResume = Present(BroadcastPlayback.Playing, seconds: 3.85, revision: 2, artist: "Lin", silent: true);
+        Require(CountBlue(partialPause) > CountBlue(baseline) && CountBlue(earlyResume) == CountBlue(partialPause) &&
+            CountBlue(silentResume) == CountBlue(baseline),
+            "Resuming early into silence must render the residual bars fading down to the baseline.");
+
+        Present(BroadcastPlayback.Playing, seconds: 4, revision: 2, artist: "Lin");
         output.SetPlayback(BroadcastPlayback.Playing, "Blue Train 车", "林", "fixture", revision: 3);
         var changedTitle = Frame();
         Require(!changedTitle.AsSpan().SequenceEqual(resumed), "A new track revision must update the current browser source.");
@@ -171,11 +181,11 @@ internal static class ObsRenderingChecks
         Require(barRuns == 8, $"The wider text viewport must place eight half-opacity white bars at the updated baseline. Found {barRuns}.");
         Console.WriteLine("OBS WPF appearance checks passed. All four layouts, artist/spectrum visibility, font, caption width, color, bar count, pause and resume updated in one source.");
 
-        byte[] Present(BroadcastPlayback playback, double seconds, long revision, string artist)
+        byte[] Present(BroadcastPlayback playback, double seconds, long revision, string artist, bool silent = false)
         {
             var ticks = (long)(Stopwatch.Frequency * seconds);
             levels.SetPlayback(playback, ticks);
-            levels.Update(Bands.AsSpan(0, settings.BarCount), enabled: true, ticks);
+            levels.Update(silent ? new float[settings.BarCount] : Bands.AsSpan(0, settings.BarCount), enabled: true, ticks);
             output.SetPlayback(playback, shortTitle, artist, "fixture", revision);
             output.SetBands(levels.Bands);
             return Frame();

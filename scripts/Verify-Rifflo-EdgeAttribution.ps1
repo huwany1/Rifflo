@@ -1,7 +1,7 @@
 #requires -Version 7.4
 [CmdletBinding()]
 param(
-    [string]$PublishDirectory = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64-edge-match-diag'),
+    [string]$PublishDirectory = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64'),
     [string]$EvidenceDirectory = (Join-Path $PSScriptRoot '..\artifacts\acceptance\edge-audio-attribution'),
     [string]$PlaywrightCli = 'playwright-cli',
     [ValidateSet('A', 'B', 'C')]
@@ -19,6 +19,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Rifflo.Verification.Helpers.ps1')
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $dotnet = Join-Path $repo '.tools\dotnet\dotnet.exe'
+if (!(Test-Path -LiteralPath $dotnet)) { $dotnet = (Get-Command dotnet).Source }
 $fixtureDll = Join-Path $repo 'tests\Rifflo.PlaybackFixture\bin\Release\net10.0-windows10.0.26100.0\Rifflo.PlaybackFixture.dll'
 $edge = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'
 $exe = Join-Path ([IO.Path]::GetFullPath($PublishDirectory)) 'Rifflo.exe'

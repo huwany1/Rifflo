@@ -1,0 +1,127 @@
+using System.Runtime.CompilerServices;
+using Manager = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager;
+using Properties = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties;
+using Session = Windows.Media.Control.GlobalSystemMediaTransportControlsSession;
+using PlaybackStatus = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus;
+
+// Match only the surface MediaMonitor calls. These controllable operations exercise
+// the real selection worker, but do not claim to simulate Windows or the private Edge service.
+namespace Windows.Foundation
+{
+    internal interface IAsyncOperation<T>
+    {
+        Task<T> AsTask(CancellationToken token = default);
+        TaskAwaiter<T> GetAwaiter();
+        void Cancel();
+    }
+
+    internal sealed class Operation<T> : IAsyncOperation<T>
+    {
+        private readonly TaskCompletionSource<T> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int cancelCalls;
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Action? OnCancel { get; init; }
+        public int CancelCalls => Volatile.Read(ref cancelCalls);
+        public void Complete(T result) => completion.SetResult(result);
+
+        public void Cancel()
+        {
+            Interlocked.Increment(ref cancelCalls);
+            // Cancellation need not cause the pending operation to return.
+            OnCancel?.Invoke();
+        }
+
+        public Task<T> AsTask(CancellationToken token = default)
+        {
+            Started.TrySetResult();
+            return completion.Task.WaitAsync(token);
+        }
+
+        public TaskAwaiter<T> GetAwaiter() => AsTask().GetAwaiter();
+
+        public static Operation<T> Ready(T result)
+        {
+            var operation = new Operation<T>();
+            operation.Complete(result);
+            return operation;
+        }
+    }
+}
+
+namespace Windows.Media.Control
+{
+    using Windows.Foundation;
+
+    internal sealed class SessionsChangedEventArgs;
+    internal sealed class CurrentSessionChangedEventArgs;
+    internal sealed class PlaybackInfoChangedEventArgs;
+    internal sealed class MediaPropertiesChangedEventArgs;
+    internal enum GlobalSystemMediaTransportControlsSessionPlaybackStatus { Playing, Paused, Stopped, Changing, Closed }
+    internal sealed record GlobalSystemMediaTransportControlsSessionPlaybackInfo(PlaybackStatus PlaybackStatus);
+    internal sealed record GlobalSystemMediaTransportControlsSessionMediaProperties(string Title, string Artist = "",
+        string AlbumTitle = "", int TrackNumber = 0);
+
+    internal sealed class GlobalSystemMediaTransportControlsSession(string title, string? appId = "Fixture.Player")
+    {
+        private IAsyncOperation<Properties> operation = Operation<Properties>.Ready(new(title));
+        private int sourceReads;
+
+        public string? AppId { get; set; } = appId;
+        public bool FailSourceRead { get; set; }
+        public IAsyncOperation<Properties> InitialMetadata { init => operation = value; }
+        public PlaybackStatus Status { get; init; } = PlaybackStatus.Playing;
+        public int SourceReads => Volatile.Read(ref sourceReads);
+
+        public string? SourceAppUserModelId
+        {
+            get
+            {
+                Interlocked.Increment(ref sourceReads);
+                return FailSourceRead ? throw new InvalidOperationException("AUMID unavailable") : AppId;
+            }
+        }
+
+        public event Action<Session, PlaybackInfoChangedEventArgs>? PlaybackInfoChanged;
+        public event Action<Session, MediaPropertiesChangedEventArgs>? MediaPropertiesChanged;
+        public GlobalSystemMediaTransportControlsSessionPlaybackInfo GetPlaybackInfo() => new(Status);
+        public IAsyncOperation<Properties> TryGetMediaPropertiesAsync() => Volatile.Read(ref operation);
+        public void NotifyPlayback() => PlaybackInfoChanged?.Invoke(this, new());
+
+        public void ChangeMetadata(IAsyncOperation<Properties> next)
+        {
+            Volatile.Write(ref operation, next);
+            MediaPropertiesChanged?.Invoke(this, new());
+        }
+    }
+
+    internal sealed class GlobalSystemMediaTransportControlsSessionManager
+    {
+        public static Manager Instance { get; set; } = null!;
+        public required IReadOnlyList<Session> Sessions { get; init; }
+        public required Session Current { get; set; }
+        public static IAsyncOperation<Manager> RequestAsync() => Operation<Manager>.Ready(Instance);
+        public IReadOnlyList<Session> GetSessions() => Sessions;
+        public Session GetCurrentSession() => Current;
+        public event Action<Manager, SessionsChangedEventArgs>? SessionsChanged;
+        public event Action<Manager, CurrentSessionChangedEventArgs>? CurrentSessionChanged;
+        public void NotifySessions() => SessionsChanged?.Invoke(this, new());
+
+        public void ChangeCurrent(Session current)
+        {
+            Current = current;
+            CurrentSessionChanged?.Invoke(this, new());
+        }
+    }
+}
+
+namespace Rifflo.Media
+{
+    internal sealed class WindowsNowPlayingEdge
+    {
+        public static bool IsAvailable => false;
+        public string LastProbeStatus => "";
+        public EdgeNowPlaying? Read(string source) => null;
+    }
+
+    internal sealed record EdgeNowPlaying(string Title, string Artist, uint ProcessId, long CreatedAt, nint WindowHandle, string ImagePath);
+}

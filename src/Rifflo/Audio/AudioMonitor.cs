@@ -185,7 +185,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
                     {
                         transition = new(observedAt);
                         selected.SetTransition(transition);
-                        capture.SuspendForTransition(now);
+                        capture.SuspendSamples(now, forTransition: true);
                         _ = ExpireTransitionAsync(selected, transition);
                         return;
                     }
@@ -770,7 +770,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
             {
                 // A short inactive window between tracks invalidates samples, but a recorder for
                 // the same verified process can be approved again if its audio session resumes.
-                capture.Suspend();
+                capture.SuspendSamples(Stopwatch.GetTimestamp());
                 nextMatch = now + timing.WaitingInterval;
                 Publish();
                 return;
@@ -1045,19 +1045,21 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
             }
         }
 
-        public void Suspend() => Volatile.Write(ref approvedEpoch, -1);
-
-        public void SuspendForTransition(long now)
+        public void SuspendSamples(long now, bool forTransition = false)
         {
             lock (packetGate)
             {
-                Suspend();
+                if (!forTransition && approvedEpoch == -1)
+                    return;
+
+                Volatile.Write(ref approvedEpoch, -1);
                 Volatile.Write(ref sampleGeneration, Interlocked.Increment(ref owner.sampleGeneration));
                 Envelope.Suspend(now);
                 Analyzer.Reset();
                 resetWindow = Analyzer.WindowSequence;
                 firstPacket = firstFft = firstBands = false;
-                owner.EmitTrace("AudioSuspended", this, now);
+                if (forTransition)
+                    owner.EmitTrace("AudioSuspended", this, now);
             }
         }
 

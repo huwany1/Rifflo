@@ -539,6 +539,38 @@ internal static class AudioMonitorChecks
             new Dictionary<uint, ProcessIdentity> { [root.Id] = root, [child.Id] = child }, [new(child.Id, false, "output")]);
     }
 
+    public static async Task InactiveSessionClearsBufferedAudio()
+    {
+        var fixture = new Fixture();
+        await using var monitor = fixture.CreateMonitor(timing: Timing with { PacketGrace = 5000 });
+        var playing = new TrackState("First", "Playing track", "", PlayState.Playing) { SessionId = 1 };
+        var recorder = await Play(fixture, monitor, playing, Tone(115, SpectrumAnalyzer.Size + 1000));
+        var originalGeneration = monitor.ReadDiagnostics()?.SampleGeneration;
+        var windows = monitor.FftCount;
+
+        fixture.Match = _ => new(MatchState.Waiting, MatchBasis.ExactIdentity, MatchReason.NoActiveAudio);
+        fixture.LastSource.Changed();
+        await WaitFor(() => monitor.ReadDiagnostics() is { State: nameof(MatchState.Waiting), Approved: false });
+
+        // No UI frames ran while the source was inactive, so approval itself must
+        // keep the original, unread analyzer frames out of the next display frame.
+        fixture.Match = _ => Matched(First);
+        fixture.LastSource.Changed();
+        await WaitFor(() => monitor.ReadDiagnostics() is { State: nameof(MatchState.Matched), Approved: true });
+        var levels = new float[AudioMonitor.BandCount];
+        monitor.ReadBands(levels, 1, Stopwatch.GetTimestamp(), out long staleGeneration);
+        Check(staleGeneration == 0 && levels.All(level => level == 0) && !monitor.Capturing,
+            "Reapproving the connection cannot expose unread FFT frames or signal from before inactivity.");
+
+        recorder.Emit(Tone(4500, SpectrumAnalyzer.Size - 1));
+        Check(monitor.FftCount == windows, "An incomplete fresh PCM window cannot include any pre-inactivity samples.");
+        recorder.Emit(Tone(4500, 1));
+        monitor.ReadBands(levels, 1, Stopwatch.GetTimestamp() + Stopwatch.Frequency / 10, out long generation);
+        Check(monitor.FftCount == windows + 1 && generation != 0 && generation != originalGeneration &&
+            levels.Skip(AudioMonitor.BandCount / 2).Max() > levels.Take(AudioMonitor.BandCount / 2).Max() && fixture.Created == 1,
+            "A fresh full window drives the same native recorder in a new sample generation.");
+    }
+
     public static async Task SameSessionTransition()
     {
         var fixture = new Fixture();
@@ -774,7 +806,8 @@ internal static class AudioMonitorChecks
         public FakeRecorder LastRecorder => Volatile.Read(ref recorder)!;
         public FakeSource LastSource => Volatile.Read(ref activeSource)!;
 
-        public AudioMonitor CreateMonitor(bool collectDiagnostics = false, bool collectOwnershipEvidence = false) => new((changed, topologyChanged) =>
+        public AudioMonitor CreateMonitor(bool collectDiagnostics = false, bool collectOwnershipEvidence = false,
+            AudioTiming? timing = null) => new((changed, topologyChanged) =>
         {
             var source = new FakeSource(this, changed, topologyChanged);
             Volatile.Write(ref activeSource, source);
@@ -787,7 +820,7 @@ internal static class AudioMonitorChecks
             Volatile.Write(ref recorder, opened);
             Interlocked.Increment(ref created);
             return Task.FromResult<IAudioRecorder?>(opened);
-        }, Timing, collectDiagnostics, collectOwnershipEvidence);
+        }, timing ?? Timing, collectDiagnostics, collectOwnershipEvidence);
     }
 
     private sealed class FakeSource(Fixture owner, Action changed, Action topologyChanged) : IAudioSource

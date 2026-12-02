@@ -34,6 +34,7 @@ var tests = new (string Name, Action Check)[]
     ("A competing AUMID cancels old bands and its departure recovers the same source", () => AudioMonitorChecks.CompetitionChanges().GetAwaiter().GetResult()),
     ("A changed Edge owner revokes samples even when all caption and public session fields stay the same", () => AudioMonitorChecks.BrowserOwnerChangesWithSameMedia().GetAwaiter().GetResult()),
     ("Edge process replacement rejects late packets and FFT history, then reconnects with new audio", () => AudioMonitorChecks.BrowserPidReuseRecovery().GetAwaiter().GetResult()),
+    ("An inactive audio session drops buffered samples while retaining its recorder", () => AudioMonitorChecks.InactiveSessionClearsBufferedAudio().GetAwaiter().GetResult()),
     ("A same-session transition gates samples, clears FFT history and preserves the recorder", () => AudioMonitorChecks.SameSessionTransition().GetAwaiter().GetResult()),
     ("Timeout, pause and changes in ownership or availability revoke a retained recorder", () => AudioMonitorChecks.TransitionRevocation().GetAwaiter().GetResult()),
     ("Missing or invalid settings recover and valid settings round-trip", CheckSettings),

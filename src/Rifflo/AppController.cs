@@ -48,7 +48,7 @@ internal sealed class AppController : IDisposable
     private bool _tailHasSpectrum;
     private bool _spectrumVisible;
     private bool _spectrumFramesRunning;
-    private bool _broadcastPauseFramesRunning;
+    private bool _broadcastFadeFramesRunning;
     private SpectrumPresentation _spectrum;
     private bool _needsSave;
     private bool _saveSucceeded = true;
@@ -122,22 +122,28 @@ internal sealed class AppController : IDisposable
             _settingsWindow.OptionsUpdated += UpdateSettings;
             _settingsWindow.ResetPosition += ResetPosition;
             _settingsWindow.ResetAll += ResetSettings;
-            _settingsWindow.IsVisibleChanged += (_, _) =>
-            {
-                TraceVisibility("settings");
-                Refresh();
-            };
+            _settingsWindow.IsVisibleChanged += (_, _) => SettingsVisibilityChanged();
+            _settingsWindow.StateChanged += (_, _) => SettingsVisibilityChanged();
         }
 
+        if (_settingsWindow.WindowState == WindowState.Minimized)
+            _settingsWindow.WindowState = WindowState.Normal;
         if (!_settingsWindow.IsVisible)
             _settingsWindow.Show();
-        _settingsWindow.WindowState = WindowState.Normal;
         if (!_settingsWindow.Activate())
         {
             _settingsWindow.Topmost = true;
             _settingsWindow.Topmost = false;
         }
         UpdateStatus();
+    }
+
+    private bool SettingsVisible => _settingsWindow is { IsVisible: true, WindowState: not WindowState.Minimized };
+
+    private void SettingsVisibilityChanged()
+    {
+        TraceVisibility("settings");
+        Refresh();
     }
 
     private async void Quit()
@@ -339,7 +345,7 @@ internal sealed class AppController : IDisposable
         if (_pauseStartedAt is { } pausedAt && OverlayPlayback.PauseRemaining(pausedAt, now) <= TimeSpan.Zero)
             EndPauseTail();
         var playing = _track.IsPlaying;
-        var (showReal, showPreview) = OverlayPlayback.Resolve(_track, _pauseStartedAt.HasValue, _manuallyHidden, _settingsWindow?.IsVisible == true);
+        var (showReal, showPreview) = OverlayPlayback.Resolve(_track, _pauseStartedAt.HasValue, _manuallyHidden, SettingsVisible);
         var hidePlaybackSpectrum = _manuallyHidden && _broadcast is null;
         if (!_track.IsTransition || !MatchesRequestedTrack || !SpectrumPresentation.CaptureEnabled(_settings, _track, hidePlaybackSpectrum))
             ReconcileAudio(SpectrumPresentation.WantsCapture(_settings, _track, playing, hidePlaybackSpectrum));
@@ -533,17 +539,17 @@ internal sealed class AppController : IDisposable
         if (_broadcast is not { } broadcast)
             return;
 
-        var fadingOut = _broadcastSpectrum.Update(_levels, _settings.SpectrumEnabled, now);
+        var fading = _broadcastSpectrum.Update(_levels, _settings.SpectrumEnabled, now);
         broadcast.SetBands(_broadcastSpectrum.Bands);
-        SetBroadcastPauseFramesRunning(fadingOut);
+        SetBroadcastFadeFramesRunning(fading);
     }
 
-    private void SetBroadcastPauseFramesRunning(bool running)
+    private void SetBroadcastFadeFramesRunning(bool running)
     {
-        if (_broadcastPauseFramesRunning == running)
+        if (_broadcastFadeFramesRunning == running)
             return;
 
-        _broadcastPauseFramesRunning = running;
+        _broadcastFadeFramesRunning = running;
         if (running)
             _frames.Tick += DrawBroadcastSpectrum;
         else
@@ -727,7 +733,7 @@ internal sealed class AppController : IDisposable
         if (_broadcast is not { } broadcast)
             return;
 
-        SetBroadcastPauseFramesRunning(false);
+        SetBroadcastFadeFramesRunning(false);
         _broadcast = null;
         _broadcastSpectrum.SetPlayback(BroadcastPlayback.Waiting, Stopwatch.GetTimestamp());
         broadcast.Dispose();
@@ -749,8 +755,6 @@ internal sealed class AppController : IDisposable
             _eventTrace?.Write(new { Kind = "BroadcastPlayback", StopwatchTimestamp = now, Playback = playback.ToString() });
         if (playback != BroadcastPlayback.Playing || !_settings.SpectrumEnabled)
             DrawBroadcastSpectrum(now);
-        else
-            SetBroadcastPauseFramesRunning(false);
     }
 
     private static string OneLine(string text) => text.Replace('\r', ' ').Replace('\n', ' ')
@@ -758,15 +762,23 @@ internal sealed class AppController : IDisposable
 
     private void UpdateStatus()
     {
-        if (_settingsWindow?.IsVisible == true)
-            _settingsWindow.SetStatus(GetStatusText());
+        if (SettingsVisible)
+            _settingsWindow?.SetStatus(GetStatusText());
     }
 
     private string GetStatusText()
     {
         var player = SettingsWindow.FormatSource(_track.Source);
-        var playback = _track.IsTransition ? "正在切换歌曲" : _track.IsPlaying ? "正在播放" : "已暂停";
-        var source = _track.HasTitle
+        var playback = _track switch
+        {
+            { IsTransition: true } or { State: PlayState.Changing } => "正在切换歌曲",
+            { State: PlayState.Playing } => "正在播放",
+            { State: PlayState.Paused } => "已暂停",
+            { State: PlayState.Stopped } => "已停止",
+            _ => "未播放"
+        };
+        var showPlayback = _track.HasTitle || (_track.Source.Length != 0 && _track.State is PlayState.Stopped or PlayState.Changing);
+        var source = showPlayback
             ? player.Length == 0 ? playback : $"{playback} · {player}"
             : _mediaFailed ? "暂时无法读取系统媒体会话" : "等待支持系统媒体信息的播放器";
         var spectrum = _spectrum.Mode switch
@@ -825,7 +837,7 @@ internal sealed class AppController : IDisposable
         Window = window,
         Real = _real.IsVisible,
         Preview = _preview.IsVisible,
-        SettingsVisible = _settingsWindow?.IsVisible == true,
+        SettingsVisible,
         _track.Title,
         _track.Source,
         State = _track.State.ToString(),
@@ -888,7 +900,7 @@ internal sealed class AppController : IDisposable
             _settings.ObsBrowserSourceEnabled,
             ObsBrowserSourceListening = _obs is not null,
             ObsBrowserSourceHasSubscribers = _obs?.HasSubscribers == true,
-            SettingsVisible = _settingsWindow?.IsVisible == true,
+            SettingsVisible,
             _settings.PositionLocked,
             _settings.SpectrumEnabled,
             _settings.LiveCaptureEnabled,

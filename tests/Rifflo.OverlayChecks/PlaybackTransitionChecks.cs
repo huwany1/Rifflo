@@ -205,6 +205,22 @@ internal static class PlaybackTransitionChecks
         Require(spectrum.Bands.SequenceEqual(signal), "resuming restores the current source without switching spectrum sources");
         Require(!spectrum.Update(signal, enabled: false, At(2600)) && spectrum.Bands.SequenceEqual(new float[2]),
             "disabling the spectrum clears and stops its broadcast bands");
+
+        spectrum.Update(signal, enabled: true, At(2700));
+        spectrum.Update(signal, enabled: true, At(2950));
+        spectrum.SetPlayback(BroadcastPlayback.Paused, At(3000));
+        var silence = new float[signal.Length];
+        Require(spectrum.Update(silence, enabled: true, At(3200)), "an incomplete pause fade still needs frames");
+        var pausedBand = spectrum.Bands[0];
+        Require(pausedBand > 0, "an incomplete pause fade leaves visible bands");
+
+        spectrum.SetPlayback(BroadcastPlayback.Playing, At(3200));
+        Require(spectrum.Update(silence, enabled: true, At(3200)) && spectrum.Bands[0] == pausedBand,
+            "resuming into silence keeps animating from the last displayed bands");
+        Require(spectrum.Update(silence, enabled: true, At(3325)) && spectrum.Bands[0] < pausedBand,
+            "the residual bands shrink during the resume fade without samples");
+        Require(!spectrum.Update(silence, enabled: true, At(3450)) && spectrum.Bands.SequenceEqual(silence),
+            "the resumed spectrum reaches the baseline and stops requesting fade frames");
     }
 
     private static TrackState Track(PlayState state, string title) => new("kugou", title, "", state) { SessionId = 1 };

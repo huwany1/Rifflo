@@ -1,7 +1,7 @@
 #requires -Version 7.4
 [CmdletBinding()]
 param(
-    [string]$PublishDirectory = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64-spectrum-verified'),
+    [string]$PublishDirectory = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64'),
     [string]$EvidenceDirectory = (Join-Path $PSScriptRoot '..\artifacts\verification\edge-shared-tree')
 )
 
@@ -12,6 +12,7 @@ $Repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $Mode = 'Edge'
 $release = (Resolve-Path -LiteralPath $PublishDirectory).Path
 $Sdk = Join-Path $Repo '.tools\dotnet\dotnet.exe'
+if (!(Test-Path -LiteralPath $Sdk)) { $Sdk = (Get-Command dotnet).Source }
 $EvidenceDirectory = [IO.Path]::GetFullPath($EvidenceDirectory)
 New-Item -ItemType Directory -Path $EvidenceDirectory -Force | Out-Null
 Remove-Item -LiteralPath (Join-Path $EvidenceDirectory 'error.json') -ErrorAction SilentlyContinue

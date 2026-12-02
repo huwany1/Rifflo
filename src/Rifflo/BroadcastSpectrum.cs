@@ -21,7 +21,9 @@ internal sealed class BroadcastSpectrum
 
         Playback = playback;
         _bands.CopyTo(_fadeFrom, 0);
-        _fadeStartedAt = playback == BroadcastPlayback.Paused ? now : null;
+        // Resume an interrupted fade even if the live source has no current bands.
+        _fadeStartedAt = playback == BroadcastPlayback.Paused ||
+            (playback == BroadcastPlayback.Playing && Array.Exists(_fadeFrom, static level => level > 0)) ? now : null;
         if (playback == BroadcastPlayback.Waiting)
             Array.Clear(_bands);
         return true;
@@ -69,6 +71,6 @@ internal sealed class BroadcastSpectrum
             hasLevels |= _bands[index] > 0;
         }
 
-        return pausing && hasLevels && progress < 1;
+        return progress < 1 && (!pausing || hasLevels);
     }
 }

@@ -14,7 +14,8 @@ internal sealed class ObsBrowserSource : IDisposable
     public const int Height = 128;
     public const string Url = "http://127.0.0.1:47831/";
     internal const int FrameBytes = Width * Height * 4;
-    internal const int MaximumConnections = 8;
+    internal const int MaximumFrameConnections = 8;
+    private const int MaximumConnections = MaximumFrameConnections + 4;
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan ClientTimeout = TimeSpan.FromSeconds(5);
     private static readonly byte[] PageResponse = LoadResourceResponse("BrowserSource.html", "text/html",
@@ -24,6 +25,7 @@ internal sealed class ObsBrowserSource : IDisposable
     private static readonly byte[] WorkerResponse = LoadResourceResponse("OfflineWorker.js", "text/javascript");
     private static readonly byte[] ReadyResponse = "HTTP/1.1 204 No Content\r\nX-Rifflo-Obs-Ready: 1\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"u8.ToArray();
     private static readonly byte[] NotFoundResponse = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray();
+    private static readonly byte[] BusyResponse = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray();
 
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _shutdown = new();
@@ -33,6 +35,7 @@ internal sealed class ObsBrowserSource : IDisposable
     private TaskCompletionSource _frameChanged = NewFrameSignal();
     private long _version;
     private bool _hasFrame;
+    private int _frameConnectionCount;
     private int _subscriberCount;
     private int _disposed;
 
@@ -163,11 +166,26 @@ internal sealed class ObsBrowserSource : IDisposable
                     return;
                 }
 
-                var upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                    + $"Sec-WebSocket-Accept: {accept}\r\n\r\n";
-                await stream.WriteAsync(Encoding.ASCII.GetBytes(upgrade), timeout.Token);
-                using var socket = WebSocket.CreateFromStream(stream, isServer: true, subProtocol: null, Timeout.InfiniteTimeSpan);
-                await StreamFramesAsync(socket, timeout);
+                // Keep capacity for page loads, offline worker updates and readiness checks.
+                if (Interlocked.Increment(ref _frameConnectionCount) > MaximumFrameConnections)
+                {
+                    Interlocked.Decrement(ref _frameConnectionCount);
+                    await stream.WriteAsync(BusyResponse, timeout.Token);
+                    return;
+                }
+
+                try
+                {
+                    var upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        + $"Sec-WebSocket-Accept: {accept}\r\n\r\n";
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(upgrade), timeout.Token);
+                    using var socket = WebSocket.CreateFromStream(stream, isServer: true, subProtocol: null, Timeout.InfiniteTimeSpan);
+                    await StreamFramesAsync(socket, timeout);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _frameConnectionCount);
+                }
             }
             catch (Exception error) when (error is IOException or SocketException or WebSocketException or OperationCanceledException)
             {

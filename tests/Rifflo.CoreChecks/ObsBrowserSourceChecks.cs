@@ -79,7 +79,7 @@ internal static class ObsBrowserSourceChecks
         var extra = new List<ClientWebSocket>();
         try
         {
-            for (var index = 2; index < ObsBrowserSource.MaximumConnections; index++)
+            for (var index = 2; index < ObsBrowserSource.MaximumFrameConnections; index++)
             {
                 var connection = await ConnectAsync(address, cancellation);
                 extra.Add(connection);
@@ -94,7 +94,15 @@ internal static class ObsBrowserSourceChecks
             {
                 refused = true;
             }
-            Require(refused, "Connections above the server's client limit are refused.");
+            Require(refused, "Connections above the server's frame client limit are refused.");
+            Require(await http.GetStringAsync(address, cancellation) == page,
+                "The OBS page remains available when all frame slots are occupied.");
+            Require(await http.GetStringAsync(new Uri(address, "offline.js"), cancellation) == worker,
+                "The offline worker remains available when all frame slots are occupied.");
+            using var busyReadiness = await http.GetAsync(new Uri(address, "ready"), cancellation);
+            Require(busyReadiness.StatusCode == HttpStatusCode.NoContent &&
+                busyReadiness.Headers.GetValues("X-Rifflo-Obs-Ready").Single() == "1",
+                "The OBS readiness check remains available when all frame slots are occupied.");
         }
         finally
         {

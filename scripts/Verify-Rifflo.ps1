@@ -3,7 +3,7 @@
 param(
     [ValidateSet('Fixtures', 'Functional', 'Performance', 'Edge', 'EdgeSharedTree', 'UI', 'Overlay', 'SessionChurn', 'Spectrum', 'Broadcast')]
     [string]$Mode = 'Functional',
-    [string]$PublishDirectory = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64-spectrum-verified'),
+    [string]$PublishDirectory = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64'),
     [string]$EvidenceDirectory,
     [ValidateRange(60, 1800)]
     [int]$PhaseSeconds = 62,
@@ -259,6 +259,13 @@ function Invoke-Functional {
     $pauseMs = $pauseTimer.ElapsedMilliseconds
     $paused = Wait-Diagnostics 'paused after two-second tail' { param($s) $s.state -eq 'Paused' -and !$s.visible -and !$s.capturing }
     Add-Assertion 'pause keeps the actual overlay briefly then hides near 2 seconds' ($null -ne $atPause -and $null -eq $visible -and $pauseMs -ge 1650 -and $pauseMs -le 2800) @{ commandToHideMs = $pauseMs; commandToFixtureAcknowledgementMs = $pauseAcknowledgedMs; diagnostics = $paused }
+    Set-Playback $player 'Rifflo release 200 Hz initial' 'low.wav' 'stopped'
+    $stopped = Wait-Diagnostics 'stopped transport with a selected player' {
+        param($s) $s.state -eq 'Stopped' -and !$s.isTransition -and $s.source -eq $player.aumid -and [string]::IsNullOrEmpty($s.title)
+    }
+    Add-Assertion 'playback status distinguishes stopped and paused' ($paused.statusText -like '已暂停*' -and $stopped.statusText -like '已停止*') @{
+        paused = $paused.statusText; stopped = $stopped.statusText
+    }
     Set-Playback $player 'Rifflo release 200 Hz resumed' 'low.wav'
     $resumed = Wait-Diagnostics 'release resume' { param($s) $s.title -eq 'Rifflo release 200 Hz resumed' -and $s.visible -and $s.capturing }
 
@@ -447,7 +454,15 @@ function Invoke-DesktopVerification {
     Save-ScreenCrop 'settings.png' $b.Left $b.Top ($b.Right - $b.Left) ($b.Bottom - $b.Top)
     Test-ScaledSettings $settings
     Test-IdlePreviewPlacement $settings
-    $settings.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+    $windowPattern = $settings.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
+    $windowPattern.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Minimized)
+    $minimized = Wait-Diagnostics 'minimizing settings pauses idle preview' { param($s) !$s.settingsVisible -and !$s.preview -and !$s.animationClockRunning }
+    $windowPattern.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Normal)
+    $restored = Wait-Diagnostics 'restoring settings resumes idle preview' { param($s) $s.settingsVisible -and $s.preview -and $s.animationClockRunning }
+    Add-Assertion 'idle preview follows the settings window state' ($restored.unixTimeMs -gt $minimized.unixTimeMs) @{
+        minimized = $minimized.unixTimeMs; restored = $restored.unixTimeMs
+    }
+    $windowPattern.Close()
     Wait-Diagnostics 'closing settings removes idle preview' { param($s) !$s.preview -and !$s.overlayLayout.captionScrolling } | Out-Null
 
     $player = Start-PlaybackFixture 'Target'

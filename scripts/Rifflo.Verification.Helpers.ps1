@@ -45,7 +45,7 @@ function Start-Rifflo([string]$EventTracePath) {
         $env:RIFFLO_SETTINGS_PATH = $script:settingsPath
         $env:RIFFLO_DIAGNOSTICS = $script:diagPath
         $env:RIFFLO_TEST_MEDIA_PREFIX = if ($Mode -eq 'Edge') { $null } else { 'Rifflo.Verification.' }
-        if ($EventTracePath) { $env:RIFFLO_EVENT_TRACE = $EventTracePath }
+        $env:RIFFLO_EVENT_TRACE = if ($EventTracePath) { $EventTracePath } else { $null }
         Register-TestProcess (Start-Process -FilePath $script:exe -WorkingDirectory (Split-Path $script:exe) -PassThru)
     } finally {
         $env:RIFFLO_SETTINGS_PATH = $previousSettings

@@ -13,6 +13,8 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
 {
     private const int BrowserProbeInterval = 750;
     private static readonly long BrowserProbeLifetime = Stopwatch.Frequency * 2;
+    private static readonly TimeSpan MetadataDisplayTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan MetadataLateResultWindow = TimeSpan.FromSeconds(3);
 
     // Projected WinRT events can arrive on different threads. Only the reader mutates session state.
     private readonly Channel<Action> updates = Channel.CreateUnbounded<Action>(new UnboundedChannelOptions
@@ -125,6 +127,14 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
 
     private void CurrentSessionChanged(SessionManager sender, CurrentSessionChangedEventArgs args) => PostTimed(observedAt =>
     {
+        // Windows can return a different wrapper for the current session. Recover tracked
+        // identities before trying to correlate it by source.
+        bool sourcesRecovered = false;
+        foreach (var session in sessions.Values)
+            sourcesRecovered |= TryRecoverSource(session);
+        if (sourcesRecovered)
+            PublishSources();
+
         RefreshCurrent();
         PublishSelection(observedAt);
     });
@@ -132,7 +142,8 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     private void RefreshSessions(long observedAt)
     {
         var all = manager!.GetSessions().ToHashSet()
-            .Select(handle => (Handle: handle, Source: sessions.TryGetValue(handle, out var existing) ? existing.Source : ReadSource(handle)))
+            .Select(handle => (Handle: handle, Source: sessions.TryGetValue(handle, out var existing) && existing.Source.Length != 0
+                ? existing.Source : ReadSource(handle)))
             .ToArray();
         ordinaryEdgeSessionCount = all.Count(session => AudioSourceMatcher.IsGenericEdgeSource(session.Source));
         var available = all
@@ -149,8 +160,11 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
 
         foreach (var (handle, source) in available)
         {
-            if (sessions.ContainsKey(handle))
+            if (sessions.TryGetValue(handle, out var tracked))
+            {
+                tracked.Source = source;
                 continue;
+            }
 
             var previousPlayback = PlayState.None;
             // Windows can recreate all wrappers when one app joins or leaves. Preserve the stable
@@ -177,9 +191,16 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             bool retainingMetadata = session.State is PlayState.Playing or PlayState.Paused && session.State == previousPlayback;
             if (!retainingMetadata)
                 session.Title = session.Artist = "";
-            ReadMetadata(session, retainingMetadata);
+            ReadMetadata(session);
         }
 
+        PublishSources();
+        RefreshCurrent();
+        PublishSelection(observedAt);
+    }
+
+    private void PublishSources()
+    {
         var nextSources = sessions.Values.Select(session => session.Source)
             .Where(source => source.Length != 0).Distinct(StringComparer.OrdinalIgnoreCase)
             .Order(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -188,9 +209,28 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             Volatile.Write(ref sources, Array.AsReadOnly(nextSources));
             SourcesChanged?.Invoke();
         }
+    }
 
+    private bool RecoverSource(Session session)
+    {
+        if (!TryRecoverSource(session))
+            return false;
+
+        PublishSources();
         RefreshCurrent();
-        PublishSelection(observedAt);
+        return true;
+    }
+
+    private bool TryRecoverSource(Session session)
+    {
+        if (session.Source.Length != 0 || ReadSource(session.Handle) is not { Length: > 0 } source)
+            return false;
+
+        // This tracked wrapper contributed no Edge identity to the full session count yet.
+        session.Source = source;
+        if (AudioSourceMatcher.IsGenericEdgeSource(source))
+            ordinaryEdgeSessionCount++;
+        return true;
     }
 
     private void RefreshCurrent()
@@ -214,6 +254,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             return;
 
         session.State = ReadPlayback(sender);
+        RecoverSource(session);
         PublishSelection(observedAt);
     });
 
@@ -221,13 +262,14 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     {
         if (sessions.TryGetValue(sender, out var session))
         {
+            bool recoveredSource = RecoverSource(session);
             ReadMetadata(session);
-            if (ReferenceEquals(session, browserSession))
+            if (recoveredSource || ReferenceEquals(session, browserSession))
                 PublishSelection(observedAt);
         }
     });
 
-    private void ReadMetadata(Session session, bool retainingMetadata = false)
+    private void ReadMetadata(Session session)
     {
         if (ReferenceEquals(session, browserSession))
             InvalidateBrowserOwner();
@@ -237,7 +279,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         try
         {
             session.Pending = session.Handle.TryGetMediaPropertiesAsync();
-            _ = ReadMetadataAsync(session, generation, session.Pending, retainingMetadata);
+            _ = ReadMetadataAsync(session, generation, session.Pending);
         }
         catch (Exception error)
         {
@@ -247,42 +289,60 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     }
 
     private async Task ReadMetadataAsync(Session session, long generation,
-        IAsyncOperation<GlobalSystemMediaTransportControlsSessionMediaProperties> pending, bool retainingMetadata)
+        IAsyncOperation<GlobalSystemMediaTransportControlsSessionMediaProperties> pending)
     {
         var title = "";
         var artist = "";
         var album = "";
         var number = 0;
+        var outcome = MetadataReadOutcome.Finished;
         try
         {
-            var properties = retainingMetadata
-                ? await pending.AsTask().WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false)
-                : await pending;
+            // Even an unchanged session can stop answering property requests while reporting Playing.
+            var read = pending.AsTask();
+            GlobalSystemMediaTransportControlsSessionMediaProperties properties;
+            try { properties = await read.WaitAsync(MetadataDisplayTimeout).ConfigureAwait(false); }
+            catch (TimeoutException)
+            {
+                // Stop presenting a stale track, but give this generation a bounded chance to recover
+                // without another player notification.
+                PostTimed(observedAt => CompleteMetadata(session, generation, "", "", "", 0, observedAt,
+                    MetadataReadOutcome.WaitingForLateResult));
+                properties = await read.WaitAsync(MetadataLateResultWindow).ConfigureAwait(false);
+            }
             title = properties?.Title?.Trim() ?? "";
             artist = properties?.Artist?.Trim() ?? "";
             album = properties?.AlbumTitle?.Trim() ?? "";
             number = properties?.TrackNumber ?? 0;
         }
         catch (OperationCanceledException) { }
-        catch (TimeoutException) { IgnoreWinRtFailure(pending.Cancel); }
+        catch (TimeoutException) { outcome = MetadataReadOutcome.TimedOut; }
         catch (Exception error) { Debug.WriteLine(error); }
 
-        PostTimed(observedAt => CompleteMetadata(session, generation, title, artist, album, number, observedAt));
+        PostTimed(observedAt => CompleteMetadata(session, generation, title, artist, album, number, observedAt, outcome));
     }
 
-    private void CompleteMetadata(Session session, long generation, string title, string artist, string album, int number, long observedAt)
+    private void CompleteMetadata(Session session, long generation, string title, string artist, string album, int number,
+        long observedAt, MetadataReadOutcome outcome = MetadataReadOutcome.Finished)
     {
         if (sessions.TryGetValue(session.Handle, out var tracked) && ReferenceEquals(tracked, session) &&
             session.Generation.IsCurrent(generation))
         {
-            session.Pending = null;
+            if (outcome != MetadataReadOutcome.WaitingForLateResult)
+            {
+                var cancel = outcome == MetadataReadOutcome.TimedOut ? session.Pending : null;
+                session.Pending = null;
+                if (cancel is not null)
+                    _ = Task.Run(() => IgnoreWinRtFailure(cancel.Cancel));
+            }
+            session.Title = title;
+            session.Artist = artist;
             if (title.Length != 0)
             {
                 session.CaptionIdentity.Observe(session.LastCaption == (title, artist), album, number);
                 session.LastCaption = (title, artist);
+                RecoverSource(session);
             }
-            session.Title = title;
-            session.Artist = artist;
             PublishSelection(observedAt);
         }
     }
@@ -599,11 +659,13 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             await active.ConfigureAwait(false);
     }
 
+    private enum MetadataReadOutcome { Finished, WaitingForLateResult, TimedOut }
+
     private sealed class Session(MediaSession handle, long id, string source)
     {
         public MediaSession Handle { get; set; } = handle;
         public long Id { get; } = id;
-        public string Source { get; } = source;
+        public string Source { get; set; } = source;
         public PlayState State { get; set; }
         public string Title { get; set; } = "";
         public string Artist { get; set; } = "";

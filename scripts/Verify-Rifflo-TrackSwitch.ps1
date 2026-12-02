@@ -18,7 +18,14 @@ $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $EvidenceDirectory = [IO.Path]::GetFullPath($EvidenceDirectory)
 New-Item -ItemType Directory -Path $EvidenceDirectory -Force | Out-Null
 $script:exe = (Resolve-Path (Join-Path $PublishDirectory 'Rifflo.exe')).Path
-$script:fixture = (Resolve-Path (Join-Path $repo 'tests\Rifflo.PlaybackFixture\bin\Release\net10.0-windows10.0.26100.0\Rifflo.PlaybackFixture.exe')).Path
+$fixtureProject = Join-Path $repo 'tests\Rifflo.PlaybackFixture\Rifflo.PlaybackFixture.csproj'
+$script:fixture = Join-Path (Split-Path $fixtureProject) 'bin\Release\net10.0-windows10.0.26100.0\Rifflo.PlaybackFixture.exe'
+if (!(Test-Path -LiteralPath $script:fixture)) {
+    $dotnet = Join-Path $repo '.tools\dotnet\dotnet.exe'
+    if (!(Test-Path -LiteralPath $dotnet)) { $dotnet = (Get-Command dotnet).Source }
+    & $dotnet build $fixtureProject -c Release --nologo
+    if ($LASTEXITCODE -ne 0) { throw 'Building the Windows playback fixture failed.' }
+}
 $script:tempDir = Join-Path ([IO.Path]::GetTempPath()) ('RiffloVerification-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $script:tempDir -Force | Out-Null
 $script:ownedProcesses = [Collections.Generic.List[Diagnostics.Process]]::new()

@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)]
     [ValidateSet('Start', 'AutomaticSong', 'Songs', 'Exited', 'Restarted', 'Isolation', 'Finish')]
     [string]$Phase,
-    [string]$PublishDirectory = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64-spectrum-verified'),
+    [string]$PublishDirectory = (Join-Path $PSScriptRoot '..\artifacts\publish\win-x64'),
     [string]$EvidenceDirectory = (Join-Path $PSScriptRoot '..\artifacts\verification\kugou-spectrum'),
     [switch]$UseAutomaticSelection
 )

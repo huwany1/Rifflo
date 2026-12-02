@@ -37,10 +37,13 @@ public sealed class SettingsStore(string path)
 
     public bool Save(AppSettings settings)
     {
+        if (Path.GetDirectoryName(_path) is not { } directory || Path.EndsInDirectorySeparator(_path))
+            return false;
+
         var temporary = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
+            Directory.CreateDirectory(directory);
             using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 JsonSerializer.Serialize(file, settings.Normalize(), Json);

@@ -5,11 +5,28 @@ using NAudio.CoreAudioApi;
 using NAudio.Wave;
 
 const int SampleRate = 44100;
-using var target = Process.GetProcessById(int.Parse(args[0]));
-if (!string.Equals(target.ProcessName, "msedge", StringComparison.OrdinalIgnoreCase))
+if (args is not [var processIdText, var path] || !int.TryParse(processIdText, out var processId) ||
+    processId <= 0 || string.IsNullOrWhiteSpace(path))
+{
+    Console.Error.WriteLine("Usage: BrowserTreeAudioProbe <Edge process ID> <evidence.jsonl>");
     return 2;
+}
 
-var path = args[1];
+Process targetProcess;
+try { targetProcess = Process.GetProcessById(processId); }
+catch (ArgumentException)
+{
+    Console.Error.WriteLine($"No running process has ID {processId}.");
+    return 2;
+}
+
+using var target = targetProcess;
+if (!string.Equals(target.ProcessName, "msedge", StringComparison.OrdinalIgnoreCase))
+{
+    Console.Error.WriteLine($"Process {processId} is not Microsoft Edge.");
+    return 2;
+}
+
 var probeOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
 var output = new StreamWriter(path) { AutoFlush = true };
 await using var recorder = await new WasapiRecorderBuilder()
