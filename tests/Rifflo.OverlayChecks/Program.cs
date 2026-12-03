@@ -67,6 +67,7 @@ internal static class Program
         CheckViewportBoundary();
         CheckMarqueePixels();
         CheckTrackRevision();
+        CaptionSessionChecks.Run();
         CheckLayout();
         OverlayPlacementChecks.Run();
         CheckDefaultMarginOnNarrowScreen();

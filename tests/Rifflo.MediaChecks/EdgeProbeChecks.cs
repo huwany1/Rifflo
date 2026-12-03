@@ -472,6 +472,144 @@ internal static class EdgeProbeChecks
             "Recovery must ignore the probe from before the read failure, and a newly observed pause cannot renew ownership.");
     }
 
+    public static async Task SwitchOrDisposeWhileFirstProjectionIsBlocked(bool dispose)
+    {
+        var edge = new Session(EdgeTitle, EdgeSource);
+        var other = new Session("Other track", "Other.Player");
+        var projected = new Session(EdgeTitle, EdgeSource);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var returned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        projected.ReadPlayback = () =>
+        {
+            entered.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+            returned.TrySetResult();
+            return new(PlaybackStatus.Playing);
+        };
+
+        await using var fixture = new Fixture(edge, other);
+        await fixture.Start();
+        await fixture.WaitFor(state => state is { Source: EdgeSource, IsPlaying: true });
+        try
+        {
+            fixture.SessionManager.ChangeCurrent(projected);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            if (dispose)
+            {
+                await fixture.Monitor.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+                Require(!returned.Task.IsCompleted, "Closing must finish while the first projected playback read is blocked.");
+                return;
+            }
+
+            fixture.Monitor.PreferredSource = "Other.Player";
+            await fixture.WaitFor(state => state is { Source: "Other.Player", IsPlaying: true });
+            Require(!returned.Task.IsCompleted, "Switching players must finish while the first projected playback read is blocked.");
+
+            fixture.SessionManager.ChangeCurrent(other);
+            other.ChangeMetadata(Operation<Properties>.Ready(new("Current other track")));
+            await fixture.WaitFor(state => state.Title == "Current other track");
+            var updates = new ConcurrentQueue<TrackState>();
+            fixture.Monitor.Changed += updates.Enqueue;
+            fixture.Monitor.PreferredSource = "";
+            release.TrySetResult();
+            await returned.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await Task.Delay(150);
+            Require(fixture.State.Source == "Other.Player" && updates.All(state => state.Source == "Other.Player"),
+                "The late result cannot change Windows' newer current player.");
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    public static async Task RecoverFromExpiredFirstProjection()
+    {
+        var other = new Session("Other track", "Other.Player");
+        var edge = new Session(EdgeTitle, EdgeSource);
+        var projected = new Session(EdgeTitle, EdgeSource);
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nextEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseNext = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int reads = 0;
+        projected.ReadPlayback = () =>
+        {
+            if (Interlocked.Increment(ref reads) == 1)
+            {
+                firstEntered.TrySetResult();
+                releaseFirst.Task.GetAwaiter().GetResult();
+            }
+            else
+            {
+                nextEntered.TrySetResult();
+                releaseNext.Task.GetAwaiter().GetResult();
+            }
+            return new(PlaybackStatus.Playing);
+        };
+
+        await using var fixture = new Fixture(other, edge);
+        await fixture.Start();
+        await fixture.WaitFor(state => state is { Source: "Other.Player", IsPlaying: true });
+        var updates = new ConcurrentQueue<TrackState>();
+        fixture.Monitor.Changed += updates.Enqueue;
+        try
+        {
+            fixture.SessionManager.ChangeCurrent(projected);
+            await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await Task.Delay(2200);
+            Require(reads == 1 && fixture.State.Source == "Other.Player", "A timed-out projection still occupies the single public read slot.");
+            releaseFirst.TrySetResult();
+            await nextEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Require(updates.All(state => state.Source == "Other.Player"), "A stale Playing sample cannot make Edge current.");
+            releaseNext.TrySetResult();
+            await fixture.WaitFor(state => state is { Source: EdgeSource, IsPlaying: true });
+        }
+        finally
+        {
+            releaseFirst.TrySetResult();
+            releaseNext.TrySetResult();
+        }
+    }
+
+    public static async Task RecoverOwnershipWhileRetiredProjectionIsBlocked()
+    {
+        using var provider = new Provider();
+        var other = new Session("Other track", "Other.Player");
+        var edge = new Session(EdgeTitle, EdgeSource);
+        var retiredProjection = new Session(EdgeTitle, EdgeSource);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var returned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        retiredProjection.ReadPlayback = () =>
+        {
+            entered.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+            returned.TrySetResult();
+            return new(PlaybackStatus.Closed);
+        };
+
+        await using var fixture = new Fixture(other, edge);
+        await fixture.Start();
+        await fixture.WaitFor(state => state is { Source: "Other.Player", IsPlaying: true });
+        try
+        {
+            fixture.SessionManager.ChangeCurrent(retiredProjection);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+            fixture.SessionManager.ChangeCurrent(new Session(EdgeTitle, EdgeSource));
+            var current = await provider.NextCall();
+            current.Complete(202);
+            await fixture.WaitFor(state => state is { Source: EdgeSource, BrowserOwner: { ProcessId: 202, IsCurrent: true } });
+            Require(!returned.Task.IsCompleted, "A newer projection and its public verification can use spare capacity independently of a retired read.");
+
+            release.TrySetResult();
+            await returned.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await Task.Delay(150);
+            Require(fixture.State is { Source: EdgeSource, AudioEligible: true, BrowserOwner: { ProcessId: 202, IsCurrent: true } },
+                "The retired projection's late Closed result must leave newer ownership current.");
+        }
+        finally { release.TrySetResult(); }
+    }
+
     public static async Task RecoverUniquePublicListWhenNotCurrent()
     {
         using var provider = new Provider();

@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using Rifflo;
@@ -51,6 +52,8 @@ internal static class DiagnosticOutputChecks
             var existing = DiagnosticOutputs.Create(settings, defaultSettings, settingsAlias, defaultSettings);
             Require(existing is (null, null) && store.Load() == original && defaultStore.Load() == original,
                 "Existing settings must keep their complete values after rejecting diagnostic collisions.");
+            if (OperatingSystem.IsWindows())
+                CheckExtendedShortName(directory.FullName, defaultSettings, original);
 
             var shared = Path.Combine(directory.FullName, "diagnostic.json");
             var traceAlias = Path.Combine(directory.FullName, ".", "diagnostic.json");
@@ -70,6 +73,42 @@ internal static class DiagnosticOutputChecks
                 "A directory is not a snapshot destination and must not block a valid trace file inside it.");
         }
         finally { directory.Delete(recursive: true); }
+    }
+
+    private static void CheckExtendedShortName(string directory, string defaultSettings, AppSettings original)
+    {
+        var path = Path.Join(directory, "Long Diagnostic Settings.json");
+        var store = new SettingsStore(path);
+        Require(store.Save(original), "Could not prepare a settings file for the short-name collision check.");
+
+        const string shortName = "RFDIAG~1.JSO";
+        var shortPath = @"\\?\" + Path.Join(directory, shortName);
+        var options = new ProcessStartInfo(Path.Join(Environment.SystemDirectory, "fsutil.exe"))
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        foreach (var argument in new[] { "file", "setshortname", path, shortName })
+            options.ArgumentList.Add(argument);
+        using var fsutil = Process.Start(options)!;
+        fsutil.WaitForExit();
+        if (fsutil.ExitCode != 0 || !File.Exists(shortPath))
+        {
+            Console.WriteLine("SKIP  Diagnostic short-name check requires Windows support for short filenames in this directory");
+            return;
+        }
+
+        foreach (var (settings, output) in new[] { (path, shortPath), (shortPath, path) })
+        {
+            var (snapshot, _) = DiagnosticOutputs.Create(settings, defaultSettings, output, null);
+            var (_, trace) = DiagnosticOutputs.Create(settings, defaultSettings, null, output);
+            snapshot?.Stop();
+            trace?.StopAsync(workersStopped: false).GetAwaiter().GetResult();
+            Require(snapshot is null && trace is null && store.Load() == original,
+                "An extended short-name alias must never let a diagnostics output replace the settings file.");
+        }
     }
 
     public static async Task StreamsAndReplacesHardLinks()

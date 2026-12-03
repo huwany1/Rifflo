@@ -49,8 +49,17 @@ internal sealed class PlaybackTransition
             _pausedAt = null;
             if (next.State is PlayState.None or PlayState.Stopped or PlayState.Changing or PlayState.Closed)
                 next = next with { Title = "", Artist = "" };
-            else if (next.State == PlayState.Paused && !next.HasTitle && next.IsSameSession(previous))
-                next = next with { Title = previous.Title, Artist = previous.Artist, CaptionRevision = previous.CaptionRevision };
+            else if (!next.HasTitle && previous.HasTitle &&
+                CanKeepPaused(new(next.SessionId, next.Source, next.State), observedAt))
+            {
+                next = next with
+                {
+                    Title = previous.Title,
+                    Artist = previous.Artist,
+                    CaptionRevision = previous.CaptionRevision,
+                    IsPauseTailCaption = true
+                };
+            }
 
             next = next with
             {

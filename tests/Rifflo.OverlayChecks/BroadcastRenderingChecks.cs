@@ -106,8 +106,11 @@ internal static class BroadcastRenderingChecks
         Set("Opacity", 1.0);
         var apply = windowType.GetMethod("ApplySettings")!;
         apply.Invoke(output, [settings]);
-        windowType.GetMethod("SetPlayback")!.Invoke(output,
-            [Enum.Parse(Resolve("Overlay.BroadcastPlayback"), "Playing"), ChromaTitle, ChromaArtist, "fixture", 1L]);
+        var setPlayback = windowType.GetMethod("SetPlayback")!;
+        object[] playbackArguments = [Enum.Parse(Resolve("Overlay.BroadcastPlayback"), "Playing"), ChromaTitle, ChromaArtist, "fixture", 1L];
+        if (setPlayback.GetParameters().Length == 6)
+            playbackArguments = [..playbackArguments, Type.Missing];
+        setPlayback.Invoke(output, playbackArguments);
         windowType.GetMethod("SetBands")!.CreateDelegate<SetBands>(output)(ChromaBands);
         windowType.GetMethod("SetShown")!.Invoke(output, [true]);
         var handle = (nint)windowType.GetProperty("Handle")!.GetValue(output)!;

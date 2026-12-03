@@ -35,6 +35,15 @@ function Save-Evidence([string]$Name, $Value) {
     ConvertTo-Json -InputObject $Value -Depth 12 | Set-Content -LiteralPath $path -Encoding UTF8
 }
 
+function Open-VerificationEvidenceLock([string]$Directory, [string]$Description) {
+    $path = Join-Path $Directory '.phase.lock'
+    try { [IO.File]::Open($path, 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch [IO.IOException] {
+        if (($_.Exception.GetBaseException().HResult -band 0xffff) -notin 32, 33) { throw }
+        throw "Another $Description is using this evidence directory: $Directory"
+    }
+}
+
 function Add-Assertion([string]$Name, [bool]$Passed, $Detail) {
     $script:assertions.Add([pscustomobject]@{ check = $Name; passed = $Passed; detail = $Detail })
     Write-Host ('{0} {1}' -f $(if ($Passed) { 'PASS' } else { 'FAIL' }), $Name)

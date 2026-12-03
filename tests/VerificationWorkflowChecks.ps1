@@ -44,6 +44,45 @@ try {
         } else { Write-Output "PASS $($case.label)" }
     }
 
+    $animationCheckout = $testRoot.CreateSubdirectory('Animation evidence checkout')
+    try {
+        $animationScripts = $animationCheckout.CreateSubdirectory('scripts')
+        $animationRunner = Join-Path $animationScripts.FullName 'Verify-Rifflo-Animation.ps1'
+        Copy-Item -LiteralPath $animationScript -Destination $animationRunner
+        $animationHelpers = Join-Path $animationScripts.FullName 'Rifflo.Verification.Helpers.ps1'
+        Copy-Item -LiteralPath (Join-Path $scriptDirectory 'Rifflo.Verification.Helpers.ps1') -Destination $animationHelpers
+        Add-Content -LiteralPath $animationHelpers @'
+function Assert-RiffloLaunchShell($Executable) { 'asInvoker' }
+function Invoke-VerificationSdk($Dotnet) { $global:LASTEXITCODE = 6 }
+'@
+        $release = $animationCheckout.CreateSubdirectory('mock release')
+        [IO.File]::WriteAllText((Join-Path $release.FullName 'Rifflo.exe'), '')
+        $animationEvidence = $animationCheckout.CreateSubdirectory('evidence')
+        $staleNames = @('environment.json', 'comparisons.json', 'preflight.json', 'composed-desktop.json')
+        foreach ($name in $staleNames + 'notes.txt') {
+            [IO.File]::WriteAllText((Join-Path $animationEvidence.FullName $name), 'previous run')
+        }
+        $runArgs = @{ PublishDirectory = $release.FullName; EvidenceDirectory = $animationEvidence.FullName; Preflight = $true }
+        $lockPath = Join-Path $animationEvidence.FullName '.phase.lock'
+        $evidenceLock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+        try {
+            $actual = try { & $animationRunner @runArgs } catch { $_.Exception.Message }
+            $remaining = @($staleNames | Where-Object { [IO.File]::Exists((Join-Path $animationEvidence.FullName $_)) })
+            if ($actual -notlike 'Another animation verification run is using*' -or $remaining.Count -ne $staleNames.Count -or
+                [IO.File]::Exists((Join-Path $animationEvidence.FullName 'assertions.json'))) {
+                $failures.Add("A concurrent animation verification changed the active run evidence. Observed: $actual")
+            } else { Write-Output 'PASS Concurrent animation verification leaves evidence untouched' }
+        } finally { $evidenceLock.Dispose() }
+
+        $actual = try { & $animationRunner @runArgs } catch { $_.Exception.Message }
+        $remaining = @($staleNames | Where-Object { [IO.File]::Exists((Join-Path $animationEvidence.FullName $_)) })
+        $lastError = Get-Content -LiteralPath (Join-Path $animationEvidence.FullName 'error.json') -Raw | ConvertFrom-Json
+        if ($actual -cne 'Building the Windows playback fixture failed.' -or $remaining.Count -gt 0 -or $lastError.message -cne $actual -or
+            [IO.File]::ReadAllText((Join-Path $animationEvidence.FullName 'notes.txt')) -cne 'previous run') {
+            $failures.Add("Animation verification mixed old results with the current run. Observed: $actual. Stale files: $remaining")
+        } else { Write-Output 'PASS Reused animation directory contains the current result and preserves unrelated files' }
+    } finally { $animationCheckout.Delete($true) }
+
     & {
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($animationScript, [ref]$null, [ref]$null)
         $measure = $ast.Find({
@@ -135,7 +174,9 @@ exit 2
         $runner = Join-Path $scripts.FullName 'Verify-Rifflo-KuGou.ps1'
         Copy-Item -LiteralPath (Join-Path $scriptDirectory 'Verify-Rifflo-KuGou.ps1') -Destination $runner
         Set-Content -LiteralPath (Join-Path $scripts.FullName 'dotnet.ps1') 'exit 0'
-        Set-Content -LiteralPath (Join-Path $scripts.FullName 'Rifflo.Verification.Helpers.ps1') @'
+        $helpers = Join-Path $scripts.FullName 'Rifflo.Verification.Helpers.ps1'
+        Copy-Item -LiteralPath (Join-Path $scriptDirectory 'Rifflo.Verification.Helpers.ps1') -Destination $helpers
+        Add-Content -LiteralPath $helpers @'
 function Resolve-VerificationFilePath($Path) { $Path }
 function Test-VerificationShellElevated { $false }
 function Assert-RiffloLaunchShell($Executable) { 'asInvoker' }
@@ -201,6 +242,35 @@ function Add-Assertion($Name, $Passed, $Detail) { $script:assertions.Add([pscust
                 }
                 Write-Output 'PASS KuGou Start can retry the same evidence directory and Finish removes the new temporary files'
             } catch { $failures.Add($_.Exception.Message) }
+
+            $lockPath = Join-Path $evidence '.phase.lock'
+            $phaseLock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+            try {
+                foreach ($phase in 'Start', 'Finish') {
+                    $phaseName = $phase.ToLowerInvariant()
+                    $assertionsPath = Join-Path $evidence "$phaseName.assertions.json"
+                    $errorPath = Join-Path $evidence "$phaseName.error.json"
+                    [IO.File]::WriteAllText($assertionsPath, '[{"passed":true}]')
+                    [IO.File]::WriteAllText($errorPath, '{"message":"owned by active phase"}')
+                    $actual = try { & $runner -Phase $phase -PublishDirectory $publishDirectory -EvidenceDirectory $evidence }
+                    catch { $_.Exception.Message }
+                    if ($actual -notlike 'Another KuGou verification phase is using*' -or
+                        [IO.File]::ReadAllText($assertionsPath) -cne '[{"passed":true}]' -or
+                        ![IO.File]::Exists($errorPath) -or [IO.File]::ReadAllText($errorPath) -cne '{"message":"owned by active phase"}') {
+                        $failures.Add("A concurrent KuGou $phase changed the active run evidence. Observed: $actual")
+                    } else { Write-Output "PASS Concurrent KuGou $phase leaves evidence untouched" }
+                }
+            } finally { $phaseLock.Dispose() }
+
+            $existingAssertions = Join-Path $evidence 'start.assertions.json'
+            $existingError = Join-Path $evidence 'start.error.json'
+            $actual = try { & $runner -Phase Start -PublishDirectory $publishDirectory -EvidenceDirectory $evidence }
+            catch { $_.Exception.Message }
+            if ($actual -cne 'Choose a new evidence directory for each run.' -or
+                [IO.File]::ReadAllText($existingAssertions) -cne '[{"passed":true}]' -or
+                [IO.File]::ReadAllText($existingError) -cne '{"message":"owned by active phase"}') {
+                $failures.Add("KuGou Start changed evidence after refusing to reuse a run directory. Observed: $actual")
+            } else { Write-Output 'PASS KuGou Start preserves a previous run when refusing directory reuse' }
         } finally {
             $env:TEMP = $previousTemp
             $env:TMP = $previousTmp

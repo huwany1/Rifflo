@@ -382,6 +382,43 @@ internal static class AudioMonitorChecks
         await WaitFor(() => monitor.CaptureStatus.State == AudioCaptureState.Live);
     }
 
+    public static async Task OutputReturnsAfterLastDeviceRemoved()
+    {
+        var fixture = new Fixture { Match = _ => throw new AudioOutputUnavailableException() };
+        await using var monitor = fixture.CreateMonitor(timing: Timing with { WaitingInterval = 10_000, PacketGrace = 15_000 });
+        await monitor.SelectAsync("First", CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        var source = fixture.LastSource;
+        CheckUnavailable();
+
+        await ConnectOutput();
+        var first = fixture.LastRecorder;
+        fixture.Match = _ => throw new AudioOutputUnavailableException();
+        source.TopologyChanged();
+        await first.Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitFor(() => monitor.CaptureStatus.State == AudioCaptureState.Fallback);
+        CheckUnavailable();
+
+        await ConnectOutput();
+        Check(fixture.Created == 2 && !ReferenceEquals(fixture.LastRecorder, first),
+            "The output can be reconnected after the last active endpoint was removed.");
+
+        void CheckUnavailable() =>
+            Check(monitor.CaptureStatus is { State: AudioCaptureState.Fallback, Reason: AudioCaptureReason.CaptureFailed, Recording: false } &&
+                !source.Disposed.Task.IsCompleted, "An empty render inventory preserves the source's device notification subscription.");
+
+        async Task ConnectOutput()
+        {
+            fixture.Match = _ => Matched(First);
+            fixture.RenderTopologyChanged();
+            source.DeviceListChanged();
+            await WaitFor(() => monitor.CaptureStatus.Recording);
+            fixture.LastRecorder.Emit(new byte[SpectrumAnalyzer.Size * 4], silent: true);
+            await WaitFor(() => monitor.CaptureStatus.State == AudioCaptureState.Live);
+            Check(ReferenceEquals(fixture.LastSource, source),
+                "The original source wakes on a device-list change before its poll retry is due.");
+        }
+    }
+
     public static async Task FailedMatchAndCapture()
     {
         var fixture = new Fixture { Match = _ => new(MatchState.Ambiguous, MatchBasis.ExactIdentity, MatchReason.MultipleInstances) };
@@ -1159,6 +1196,37 @@ internal static class AudioMonitorChecks
             Check(monitor.PacketCount == packets && fixture.Created == 1 && monitor.CaptureStatus.State == AudioCaptureState.Idle,
                 "No late packet or observation can revive a retired transition request.");
         }
+    }
+
+    public static async Task ResumeRestartsPacketGrace()
+    {
+        var fixture = new Fixture();
+        var timing = Timing with { FirstPacketGrace = 600, PacketGrace = 90, IdentityInterval = 15_000 };
+        await using var monitor = fixture.CreateMonitor(timing: timing);
+        var resumed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        monitor.Trace += trace =>
+        {
+            if (trace.Kind == "AudioResumeVerified")
+                resumed.TrySetResult();
+        };
+        var playing = new TrackState("First", "Previous track", "", PlayState.Playing) { SessionId = 1 };
+        var recorder = await Play(fixture, monitor, playing, Tone(115, SpectrumAnalyzer.Size));
+        var next = playing with { Title = "Next track" };
+        var at = Stopwatch.GetTimestamp();
+        monitor.ObserveMediaSelection(next with { IsTransition = true, State = PlayState.Stopped, ObservedAt = at });
+
+        // Let the last packet from the previous track expire while the sample gate is closed.
+        await Task.Delay(timing.PacketGrace + 25);
+        monitor.ObserveMediaSelection(next with { ObservedAt = Stopwatch.GetTimestamp() });
+        await resumed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(timing.CheckInterval * 4);
+        Check(!recorder.Disposed.Task.IsCompleted && monitor.CaptureStatus is { State: AudioCaptureState.Live, Recording: true },
+            "After verifying the resumed track, the retained recorder gets a fresh grace period for its first new packet.");
+
+        var accepted = monitor.PacketCount;
+        recorder.Emit(Tone(4500, SpectrumAnalyzer.Size));
+        Check(monitor.PacketCount == accepted + 1 && fixture.Created == 1 && monitor.Capturing,
+            "The new audio reaches the same recorder after the old track's packet deadline has passed.");
     }
 
     private static async Task<FakeRecorder> Play(Fixture fixture, AudioMonitor monitor, TrackState track, byte[] initialSamples)

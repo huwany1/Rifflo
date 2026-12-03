@@ -45,7 +45,6 @@ $highRegionStart = 0.64
 $isolationRatio = 0.25
 $inputRatioLimit = 4.0
 $errorLog = Join-Path $EvidenceDirectory "$($Phase.ToLowerInvariant()).error.json"
-Remove-Item -LiteralPath $errorLog -ErrorAction SilentlyContinue
 
 function Get-LiveDiagnostics {
     $sample = Read-JsonSnapshot $script:diagPath
@@ -436,9 +435,19 @@ function Invoke-IsolationTrial {
     ) @{ preExistingCount = $oldBrowsers.Count; survivingCount = $survivingOldBrowsers.Count }
 }
 
+$phaseLock = Open-VerificationEvidenceLock $EvidenceDirectory 'KuGou verification phase'
+try {
+    if ($Phase -eq 'Start' -and (Test-Path -LiteralPath $manifestPath)) {
+        throw 'Choose a new evidence directory for each run.'
+    }
+    [IO.File]::Delete($errorLog)
+} catch {
+    $phaseLock.Dispose()
+    throw
+}
+
 try {
     if ($Phase -eq 'Start') {
-        if (Test-Path -LiteralPath $manifestPath) { throw 'Choose a new evidence directory for each run.' }
         $sdk = Join-Path $repo '.tools\dotnet\dotnet.exe'
         if (!(Test-Path -LiteralPath $sdk)) { $sdk = (Get-Command dotnet).Source }
         Invoke-VerificationSdk $sdk build (Join-Path $repo 'tests\Rifflo.PlaybackFixture\Rifflo.PlaybackFixture.csproj') -c Release --nologo
@@ -585,23 +594,25 @@ try {
     Save-Evidence "$($Phase.ToLowerInvariant()).error.json" @{ message = $_.Exception.Message; stack = $_.ScriptStackTrace }
     throw
 } finally {
-    for ($index = $script:ownedProcesses.Count - 1; $index -ge 0; $index--) {
-        Stop-TestProcess $script:ownedProcesses[$index]
-    }
-    $cleanupDirectory = if ($Phase -eq 'Finish' -and $trial) {
-        $trial.tempDirectory
-    } elseif ($Phase -eq 'Start' -and !$startSucceeded) {
-        $startDirectory
-    }
-    if ($cleanupDirectory -and (!$script:rifflo -or $script:rifflo.HasExited)) {
-        $temp = [IO.Path]::GetFullPath($cleanupDirectory)
-        $tempRoot = [IO.Path]::GetTempPath().TrimEnd([IO.Path]::DirectorySeparatorChar)
-        if ((Split-Path $temp -Parent) -eq $tempRoot -and (Split-Path $temp -Leaf) -match '^RiffloKuGou-[a-f0-9]{32}$') {
-            if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse }
-            Save-Evidence 'temporary-cleanup.json' @{ removed = !(Test-Path -LiteralPath $temp); releaseExited = $true }
+    try {
+        for ($index = $script:ownedProcesses.Count - 1; $index -ge 0; $index--) {
+            Stop-TestProcess $script:ownedProcesses[$index]
         }
-    }
-    Save-Evidence "$($Phase.ToLowerInvariant()).assertions.json" $script:assertions.ToArray()
+        $cleanupDirectory = if ($Phase -eq 'Finish' -and $trial) {
+            $trial.tempDirectory
+        } elseif ($Phase -eq 'Start' -and !$startSucceeded) {
+            $startDirectory
+        }
+        if ($cleanupDirectory -and (!$script:rifflo -or $script:rifflo.HasExited)) {
+            $temp = [IO.Path]::GetFullPath($cleanupDirectory)
+            $tempRoot = [IO.Path]::GetTempPath().TrimEnd([IO.Path]::DirectorySeparatorChar)
+            if ((Split-Path $temp -Parent) -eq $tempRoot -and (Split-Path $temp -Leaf) -match '^RiffloKuGou-[a-f0-9]{32}$') {
+                if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse }
+                Save-Evidence 'temporary-cleanup.json' @{ removed = !(Test-Path -LiteralPath $temp); releaseExited = $true }
+            }
+        }
+        Save-Evidence "$($Phase.ToLowerInvariant()).assertions.json" $script:assertions.ToArray()
+    } finally { $phaseLock.Dispose() }
 }
 
 if (@($script:assertions | Where-Object { !$_.passed }).Count -gt 0) { exit 1 }

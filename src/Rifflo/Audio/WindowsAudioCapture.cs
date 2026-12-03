@@ -42,13 +42,14 @@ internal sealed class WindowsAudioSource(Action<AudioSourceChange> changed) : IA
 
         token.ThrowIfCancellationRequested();
         if (!endpoints.HasDevices)
-            throw new InvalidOperationException("No active audio output device.");
+            throw new AudioOutputUnavailableException();
 
         var ownershipProbe = includeOwnershipEvidence ? new AudioOwnershipProbe() : null;
         var startedAt = ownershipProbe is not null ? Stopwatch.GetTimestamp() : 0;
+        var sessionReadBoundary = ProcessSnapshot.ReadIdentityBoundary();
         var active = endpoints.ReadActive(includeLevels);
         token.ThrowIfCancellationRequested();
-        var processes = ProcessSnapshot.Read(source, active, competition.Sources);
+        var processes = ProcessSnapshot.Read(source, active, competition.Sources, sessionReadBoundary);
         token.ThrowIfCancellationRequested();
         if (browserOwner is not null &&
             (ProcessSnapshot.ReadBrowserOwner(browserOwner.ProcessId, browserOwner.WindowHandle) is not { } owner ||

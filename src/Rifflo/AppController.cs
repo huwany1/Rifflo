@@ -734,7 +734,8 @@ internal sealed class AppController : IDisposable
 
     private void ApplyCaption()
     {
-        _real.SetTrack(OneLine(_track.Title), _settings.ShowArtist ? OneLine(_track.Artist) : "", _track.Source, _track.CaptionRevision);
+        _real.SetTrack(OneLine(_track.Title), _settings.ShowArtist ? OneLine(_track.Artist) : "",
+            _track.Source, _track.CaptionRevision, _track.SessionId);
         UpdateBroadcastPlayback();
     }
 
@@ -860,12 +861,12 @@ internal sealed class AppController : IDisposable
         if (_broadcast is not { } broadcast)
             return;
 
-        var playback = !_track.HasTitle ? BroadcastPlayback.Waiting
+        var playback = !_track.HasCurrentTitle ? BroadcastPlayback.Waiting
             : _track.IsPlaying || _track.IsTransition ? BroadcastPlayback.Playing
             : _track.State == PlayState.Paused ? BroadcastPlayback.Paused
             : BroadcastPlayback.Waiting;
         broadcast.SetPlayback(playback, OneLine(_track.Title), _settings.ShowArtist ? OneLine(_track.Artist) : "",
-            _track.Source, _track.CaptionRevision);
+            _track.Source, _track.CaptionRevision, _track.SessionId);
         var now = Stopwatch.GetTimestamp();
         if (_broadcastSpectrum.SetPlayback(playback, now))
             _eventTrace?.Write(new { Kind = "BroadcastPlayback", StopwatchTimestamp = now, Playback = playback.ToString() });
@@ -893,7 +894,7 @@ internal sealed class AppController : IDisposable
             { State: PlayState.Stopped } => "已停止",
             _ => "未播放"
         };
-        var showPlayback = _track.HasTitle || (_track.Source.Length != 0 && _track.State is PlayState.Stopped or PlayState.Changing);
+        var showPlayback = _track.HasCurrentTitle || (_track.Source.Length != 0 && _track.State is PlayState.Stopped or PlayState.Changing);
         var source = showPlayback
             ? player.Length == 0 ? playback : $"{playback} · {player}"
             : _mediaFailed ? "暂时无法读取系统媒体会话" : "等待支持系统媒体信息的播放器";
@@ -911,9 +912,9 @@ internal sealed class AppController : IDisposable
             SpectrumMode.Preview when !_settings.SpectrumEnabled => "外观预览 · 频谱显示已关闭",
             SpectrumMode.Preview => "无播放 · 外观预览",
             SpectrumMode.Pausing => "频谱已暂停",
-            _ when _manuallyHidden && _track.HasTitle => "悬浮窗已隐藏",
+            _ when _manuallyHidden && _track.HasCurrentTitle => "悬浮窗已隐藏",
             _ when !_settings.SpectrumEnabled => "频谱显示已关闭",
-            _ when _track.HasTitle && _track.State == PlayState.Paused => "频谱已暂停",
+            _ when _track.HasCurrentTitle && _track.State == PlayState.Paused => "频谱已暂停",
             _ => ""
         };
         return spectrum.Length == 0 ? source : $"{source}\n{spectrum}";

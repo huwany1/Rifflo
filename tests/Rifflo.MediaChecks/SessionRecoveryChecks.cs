@@ -154,6 +154,56 @@ internal static class SessionRecoveryChecks
         await fixture.WaitFor(state => state.Title == "Replacement track");
     }
 
+    internal static async Task IgnoreCallbacksFromPreviousAttachment()
+    {
+        var session = new Session("First attachment");
+        await using var fixture = new Fixture(session);
+        await fixture.Start();
+        await fixture.WaitFor(state => state is { IsPlaying: true, Title: "First attachment" });
+        var oldPlayback = session.CapturePlaybackEvent();
+        var oldMetadata = session.CaptureMetadataEvent();
+
+        fixture.SessionManager.GetSessionList = () => [];
+        fixture.SessionManager.NotifySessions();
+        await fixture.WaitFor(state => state.SessionId == 0);
+        session.SetMetadata(Operation<Properties>.Ready(new("Second attachment")));
+        fixture.SessionManager.GetSessionList = () => [session];
+        fixture.SessionManager.NotifySessions();
+        await fixture.WaitFor(state => state is { IsPlaying: true, Title: "Second attachment" });
+
+        int playbackReads = 0, metadataReads = 0;
+        session.ReadPlayback = () =>
+        {
+            Interlocked.Increment(ref playbackReads);
+            return new(PlaybackStatus.Playing);
+        };
+        session.BeforeReadMetadata = () => Interlocked.Increment(ref metadataReads);
+        var current = new Operation<Properties>();
+        try
+        {
+            session.ChangeMetadata(current);
+            await current.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            oldPlayback();
+            oldMetadata();
+            var callbacksProcessed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            fixture.SessionManager.GetCurrent = () =>
+            {
+                callbacksProcessed.TrySetResult();
+                return session;
+            };
+            fixture.SessionManager.ChangeCurrent(session);
+            await callbacksProcessed.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Require(playbackReads == 0 && metadataReads == 1 && current.CancelCalls == 0,
+                "Previous attachments cannot read playback again or supersede the valid properties request.");
+
+            current.Complete(new("Current track"));
+            await fixture.WaitFor(state => state is { IsPlaying: true, Title: "Current track" });
+            session.NotifyPlayback();
+            await fixture.WaitFor(_ => Volatile.Read(ref playbackReads) == 1);
+        }
+        finally { current.TryComplete(new("Obsolete track")); }
+    }
+
     internal static async Task ProjectCurrentAcrossClosedSessions()
     {
         var original = new Session("Original track", "Original.Player");
@@ -232,6 +282,91 @@ internal static class SessionRecoveryChecks
         await Task.Delay(100);
         Require(Volatile.Read(ref publishedPreviousTrack) == 0 && !fixture.ObservedObsoleteTrack && fixture.State.Title == "Current track",
             "The reopened registration must use only its current metadata, including after the retiring read returns.");
+    }
+
+    internal static async Task KeepClosedSessionOutOfAudioCompetition()
+    {
+        var playing = new Session("Playing track");
+        var closed = new Session("Closed track") { Status = PlaybackStatus.Closed };
+        await using var fixture = new Fixture(playing, closed);
+        await fixture.Start();
+        await fixture.WaitFor(state => state is { IsPlaying: true, AudioEligible: true });
+
+        int reads = 0;
+        int reopened = 0;
+        closed.ReadPlayback = () =>
+        {
+            Interlocked.Increment(ref reads);
+            if (Volatile.Read(ref reopened) == 0)
+                throw new InvalidOperationException("Closed playback temporarily unavailable");
+            return new(PlaybackStatus.Playing);
+        };
+        var updates = new ConcurrentQueue<TrackState>();
+        fixture.Monitor.Changed += updates.Enqueue;
+        closed.NotifyPlayback();
+        await fixture.WaitFor(_ => Volatile.Read(ref reads) >= 3);
+        playing.ChangeMetadata(Operation<Properties>.Ready(new("Still playing")));
+        await fixture.WaitFor(state => state.Title == "Still playing");
+        Require(fixture.State.AudioEligible && updates.All(state => state.AudioEligible),
+            "A known closed registration must stay out of audio competition while its provider cannot read playback.");
+
+        closed.SetMetadata(Operation<Properties>.Ready(new("Reopened track")));
+        Volatile.Write(ref reopened, 1);
+        await fixture.WaitFor(state => state is { Title: "Still playing", IsPlaying: true, AudioEligible: false });
+        fixture.SessionManager.ChangeCurrent(closed);
+        await fixture.WaitFor(state => state is { Title: "Reopened track", IsPlaying: true, AudioEligible: false });
+    }
+
+    internal static async Task ClearInvalidatedPausedCaption(bool waitForDeadline)
+    {
+        var player = new Session("") { InitialMetadata = Operation<Properties>.Ready(new("Original track", "Original artist")) };
+        var pending = new Operation<Properties>();
+        await using var fixture = new Fixture(player);
+        try
+        {
+            await fixture.Start();
+            await fixture.WaitFor(state => state is { IsPlaying: true, Title: "Original track" });
+            player.Status = PlaybackStatus.Paused;
+            player.NotifyPlayback();
+            await fixture.WaitFor(state => state is { State: PlayState.Paused, IsTransition: false, Title: "Original track" });
+            long pausedAt = fixture.State.ObservedAt;
+
+            player.ChangeMetadata(waitForDeadline ? pending : Operation<Properties>.Ready(new("")));
+            if (waitForDeadline)
+            {
+                await pending.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                Require(fixture.State.Title == "Original track", "Keep the title within the normal properties display deadline.");
+            }
+            await fixture.WaitFor(state => state is { State: PlayState.Paused, HasCurrentTitle: false, AudioEligible: false });
+            if (waitForDeadline)
+                Require(!fixture.State.HasTitle && fixture.State.Artist.Length == 0, "The pending read's deadline also clears the finished desktop tail.");
+
+            player.ChangeMetadata(Operation<Properties>.Ready(new("Current track", "Current artist")));
+            await fixture.WaitFor(state => state is { State: PlayState.Paused, HasCurrentTitle: true, Title: "Current track", Artist: "Current artist" });
+            Require(fixture.State.ObservedAt == pausedAt, "Changing a paused caption must preserve the first pause timestamp.");
+        }
+        finally { pending.TryComplete(new("Obsolete track")); }
+    }
+
+    internal static async Task PreserveDesktopTailWhenPauseClearsTitle()
+    {
+        var player = new Session("") { InitialMetadata = Operation<Properties>.Ready(new("Original track", "Original artist")) };
+        await using var fixture = new Fixture(player);
+        await fixture.Start();
+        await fixture.WaitFor(state => state is { IsPlaying: true, HasCurrentTitle: true });
+
+        player.Status = PlaybackStatus.Paused;
+        player.NotifyPlayback();
+        player.ChangeMetadata(Operation<Properties>.Ready(new("")));
+        await fixture.WaitFor(state => state is { State: PlayState.Paused, IsTransition: false, AudioEligible: false });
+        var paused = fixture.State;
+        Require(paused is { Title: "Original track", Artist: "Original artist", HasCurrentTitle: false, IsPauseTailCaption: true },
+            "After confirmation, only the desktop can use the previously visible caption for its pause tail.");
+
+        await fixture.WaitFor(state => !state.HasTitle);
+        Require(fixture.State is { State: PlayState.Paused, IsPauseTailCaption: false } && fixture.State.ObservedAt == paused.ObservedAt &&
+            Stopwatch.GetElapsedTime(paused.ObservedAt) >= TrackState.PauseTailDuration,
+            "The same pause clears its remaining desktop caption at the original deadline without another provider event.");
     }
 
     internal static async Task ReplaceWrapperAcrossClosedSessions()

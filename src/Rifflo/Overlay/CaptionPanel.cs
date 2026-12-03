@@ -18,6 +18,7 @@ internal sealed class CaptionPanel : FrameworkElement
     private string _artist = "";
     private string _source = "";
     private long _revision;
+    private long _sessionId;
     private double _fontSize = 20;
     private double _targetWidth = 260;
     private double _viewportWidth;
@@ -61,11 +62,14 @@ internal sealed class CaptionPanel : FrameworkElement
         RestartScroll();
     }
 
-    public void SetTrack(string title, string artist, string source = "", long revision = 0, bool marqueeEnabled = true)
+    public void SetTrack(string title, string artist, string source = "", long revision = 0, bool marqueeEnabled = true,
+        long sessionId = 0)
     {
-        var trackChanged = _revision != revision || !string.Equals(_source, source, StringComparison.OrdinalIgnoreCase);
+        var trackChanged = _sessionId != sessionId || _revision != revision ||
+            !string.Equals(_source, source, StringComparison.OrdinalIgnoreCase);
         _source = source;
         _revision = revision;
+        _sessionId = sessionId;
         if (_title == title && _artist == artist && _marqueeEnabled == marqueeEnabled)
         {
             if (trackChanged)

@@ -12,6 +12,7 @@ namespace Rifflo.Media;
 public sealed class MediaMonitor : IDisposable, IAsyncDisposable
 {
     private const int BrowserProbeInterval = 750;
+    private const int MaximumPendingPublicBrowserReads = 2;
     private const int InitialConnectionRetryDelay = 500;
     private const int MaximumConnectionRetryDelay = 5000;
     private const int MaximumPendingActivations = 2;
@@ -50,6 +51,9 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     private BrowserProbeAttempt? browserProbeAttempt;
     private BrowserProbeEvidence? browserProbeEvidence;
     private BrowserPublicCheck? browserPublicCheck;
+    private readonly List<BrowserCurrentProjection> browserCurrentProjectionReads = new(MaximumPendingPublicBrowserReads);
+    private BrowserCurrentProjection? browserCurrentProjection;
+    private bool browserCurrentProjectionPending;
     private long browserPublicGeneration;
     private Session? browserSession;
     private MediaSession? browserHandle;
@@ -230,6 +234,8 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         ordinaryEdgeSessionCount = 0;
         browserProbeFoundListConflict = false;
         browserCurrentPlaybackConflict = false;
+        browserCurrentProjection = null;
+        browserCurrentProjectionPending = false;
     }
 
     private void SessionsChanged(SessionManager sender, SessionsChangedEventArgs args) => PostTimed(observedAt =>
@@ -333,11 +339,35 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         PublishSelection(observedAt);
     }
 
-    private bool SubscribePlayback(Session session) =>
-        session.PlaybackSubscribed = TryWinRtAction(() => session.Handle.PlaybackInfoChanged += PlaybackInfoChanged);
+    private bool SubscribePlayback(Session session)
+    {
+        TypedEventHandler<MediaSession, PlaybackInfoChangedEventArgs>? handler = null;
+        handler = (_, _) => PostTimed(observedAt =>
+        {
+            if (ReferenceEquals(session.PlaybackHandler, handler))
+                RefreshPlaybackSelection(session, observedAt);
+        });
+        if (!TryWinRtAction(() => session.Handle.PlaybackInfoChanged += handler))
+            return false;
 
-    private bool SubscribeMetadata(Session session) =>
-        session.MetadataSubscribed = TryWinRtAction(() => session.Handle.MediaPropertiesChanged += MediaPropertiesChanged);
+        session.PlaybackHandler = handler;
+        return true;
+    }
+
+    private bool SubscribeMetadata(Session session)
+    {
+        TypedEventHandler<MediaSession, MediaPropertiesChangedEventArgs>? handler = null;
+        handler = (_, _) => PostTimed(observedAt =>
+        {
+            if (ReferenceEquals(session.MetadataHandler, handler))
+                RefreshMetadataSelection(session, observedAt);
+        });
+        if (!TryWinRtAction(() => session.Handle.MediaPropertiesChanged += handler))
+            return false;
+
+        session.MetadataHandler = handler;
+        return true;
+    }
 
     private bool RecoverSubscriptions(Session session, long observedAt)
     {
@@ -438,6 +468,9 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     private void RefreshCurrent()
     {
         var current = ReadSessionManager(static manager => manager.GetCurrentSession());
+        var previousProjection = browserCurrentProjection;
+        browserCurrentProjection = null;
+        browserCurrentProjectionPending = false;
         if (current is null)
         {
             currentId = null;
@@ -456,16 +489,70 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         var source = ReadSource(current);
         var projected = MediaSelection.FindUniqueSource(sessions.Values.Where(session => session.State != PlayState.Closed)
             .Select(session => session.Candidate), source);
-        currentId = projected;
         bool isOrdinaryEdge = AudioSourceMatcher.IsGenericEdgeSource(source);
+        if (isOrdinaryEdge && projected is { } id)
+        {
+            var session = sessions.Values.First(entry => entry.Id == id);
+            var projection = new BrowserCurrentProjection(session, session.Handle, current);
+            if (previousProjection != projection)
+                currentId = null;
+            browserCurrentProjection = projection;
+            browserCurrentProjectionPending = true;
+            return;
+        }
+
+        currentId = projected;
         if (!isOrdinaryEdge)
             browserCurrentPlaybackConflict = false;
-        if (projected.HasValue && TryReadPlayback(current, out var playback))
+        if (projected.HasValue && TryReadPlayback(current, out var playback) && playback.State == PlayState.Closed)
+            currentId = null;
+    }
+
+    private void CheckBrowserCurrentProjection()
+    {
+        if (!browserCurrentProjectionPending || browserCurrentProjection is not { } projection ||
+            browserCurrentProjectionReads.Count + (browserPublicCheck is null ? 0 : 1) >= MaximumPendingPublicBrowserReads ||
+            Equals(browserPublicCheck?.ProjectedCurrentHandle, projection.CurrentHandle) || IsReadingBrowserCurrentProjection(projection))
+            return;
+
+        // Leave one spare public slot when an earlier projected wrapper is still blocked.
+        browserCurrentProjectionReads.Add(projection);
+        browserCurrentProjectionPending = false;
+        _ = ReadBrowserCurrentProjectionAsync(projection);
+    }
+
+    private bool IsReadingBrowserCurrentProjection(BrowserCurrentProjection projection) =>
+        browserCurrentProjectionReads.Any(read => Equals(read.CurrentHandle, projection.CurrentHandle));
+
+    private async Task ReadBrowserCurrentProjectionAsync(BrowserCurrentProjection projection)
+    {
+        var token = lifetime.Token;
+        var startedAt = Stopwatch.GetTimestamp();
+        PlaybackSample? playback;
+        try
         {
-            if (playback.State == PlayState.Closed)
-                currentId = null;
-            browserCurrentPlaybackConflict = isOrdinaryEdge && playback.State != PlayState.Playing;
+            playback = await Task.Run<PlaybackSample?>(() => TryReadPlayback(projection.CurrentHandle, out var sample) ? sample : null, token)
+                .WaitAsync(token).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+
+        PostTimed(observedAt =>
+        {
+            browserCurrentProjectionReads.Remove(projection);
+            if (ReferenceEquals(browserCurrentProjection, projection))
+            {
+                if (Stopwatch.GetTimestamp() - startedAt >= BrowserProbeLifetime)
+                    browserCurrentProjectionPending = true;
+                else if (playback is { } observed)
+                {
+                    currentId = observed.State == PlayState.Closed ? null : projection.Session.Id;
+                    browserCurrentPlaybackConflict = observed.State != PlayState.Playing;
+                }
+                else if (!browserCurrentPlaybackConflict)
+                    currentId = projection.Session.Id;
+            }
+            PublishSelection(observedAt);
+        });
     }
 
     private T ReadSessionManager<T>(Func<SessionManager, T> read)
@@ -473,12 +560,6 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         try { return read(manager!); }
         catch (Exception error) { throw new SessionManagerReadException(error); }
     }
-
-    private void PlaybackInfoChanged(MediaSession sender, PlaybackInfoChangedEventArgs args) => PostTimed(observedAt =>
-    {
-        if (sessions.TryGetValue(sender, out var session))
-            RefreshPlaybackSelection(session, observedAt);
-    });
 
     private void RefreshPlaybackSelection(Session session, long observedAt)
     {
@@ -526,7 +607,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         {
             long failedSince = session.PlaybackFailureSince ??= observedAt;
             var grace = PlaybackReadGrace - Stopwatch.GetElapsedTime(failedSince, observedAt);
-            if (grace <= TimeSpan.Zero)
+            if (grace <= TimeSpan.Zero && session.State != PlayState.Closed)
             {
                 session.State = PlayState.None;
                 session.MediaOpened = false;
@@ -547,7 +628,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             return;
 
         int delay = session.PlaybackRetryDelay;
-        if (session.State != PlayState.None)
+        if (session.State is not (PlayState.None or PlayState.Closed))
             delay = Math.Min(delay, Math.Max(1, (int)Math.Ceiling(grace.TotalMilliseconds)));
 
         Timer? retry = null;
@@ -576,16 +657,13 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         session.PlaybackRetryDelay = InitialPlaybackRetryDelay;
     }
 
-    private void MediaPropertiesChanged(MediaSession sender, MediaPropertiesChangedEventArgs args) => PostTimed(observedAt =>
+    private void RefreshMetadataSelection(Session session, long observedAt)
     {
-        if (sessions.TryGetValue(sender, out var session))
-        {
-            bool recoveredSource = RecoverSource(session);
-            ReadMetadata(session);
-            if (recoveredSource || ReferenceEquals(session, browserSession))
-                PublishSelection(observedAt);
-        }
-    });
+        bool recoveredSource = RecoverSource(session);
+        ReadMetadata(session);
+        if (recoveredSource || ReferenceEquals(session, browserSession))
+            PublishSelection(observedAt);
+    }
 
     private void ReadMetadata(Session session, bool retry = false, bool polling = false)
     {
@@ -766,9 +844,11 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         if (transition.Expire(observedAt) is { } expired)
         {
             StopTransitionTimer();
-            Publish(expired);
+            if (expired.State != PlayState.Paused)
+                Publish(expired);
         }
 
+        CheckBrowserCurrentProjection();
         var candidates = sessions.Values.Select(entry => entry.Candidate).ToArray();
         // An inactive Windows current session must not cut short the displayed player's pause tail.
         var held = candidates.FirstOrDefault(candidate => transition.CanHold(candidate) ||
@@ -923,6 +1003,9 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
                 ExpirePublicBrowserCheck();
             return;
         }
+        if (browserCurrentProjectionReads.Count >= MaximumPendingPublicBrowserReads ||
+            (browserCurrentProjection is { } projection && IsReadingBrowserCurrentProjection(projection)))
+            return;
 
         // Validate ready private evidence immediately with a new snapshot. It cannot reuse a periodic read already in flight.
         var evidence = verifyOwner ? browserProbeEvidence : null;
@@ -933,7 +1016,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         if (evidence is null)
             nextBrowserProbeAt = now + BrowserProbeInterval;
         var check = new BrowserPublicCheck(session, session.Handle, browserPublicGeneration,
-            Stopwatch.GetTimestamp(), verifyOwner, recheckCurrent, evidence);
+            Stopwatch.GetTimestamp(), verifyOwner, recheckCurrent, evidence, browserCurrentProjection?.CurrentHandle);
         browserPublicCheck = check;
         _ = ObservePublicBrowserCheckAsync(check, publicManager, session.Source);
     }
@@ -1142,8 +1225,9 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     private sealed record BrowserProbeAttempt(Task<BrowserProbeResult> Read, long StartedAt);
     private readonly record struct BrowserProbeResult(EdgeNowPlaying? Playback, string Status);
     private sealed record BrowserProbeEvidence(BrowserProbeResult Result, long StartedAt);
+    private sealed record BrowserCurrentProjection(Session Session, MediaSession ListedHandle, MediaSession CurrentHandle);
     private sealed record BrowserPublicCheck(Session Session, MediaSession Handle, long Generation, long StartedAt,
-        bool VerifyOwner, bool RecheckCurrent, BrowserProbeEvidence? Evidence);
+        bool VerifyOwner, bool RecheckCurrent, BrowserProbeEvidence? Evidence, MediaSession? ProjectedCurrentHandle);
     private readonly record struct BrowserPublicSnapshot(BrowserPublicList List, PlaybackSample? Playback = null, bool Current = false,
         bool? CurrentPlaybackConflict = null, Exception? Error = null);
     private enum BrowserPublicList { Unknown, Unique, Conflicting }
@@ -1233,11 +1317,15 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
 
     private void Unsubscribe(Session session)
     {
-        if (session.PlaybackSubscribed)
-            IgnoreWinRtFailure(() => session.Handle.PlaybackInfoChanged -= PlaybackInfoChanged);
-        if (session.MetadataSubscribed)
-            IgnoreWinRtFailure(() => session.Handle.MediaPropertiesChanged -= MediaPropertiesChanged);
-        session.PlaybackSubscribed = session.MetadataSubscribed = false;
+        // A callback captured before removal can arrive after the same wrapper has been reattached.
+        var playback = session.PlaybackHandler;
+        var metadata = session.MetadataHandler;
+        session.PlaybackHandler = null;
+        session.MetadataHandler = null;
+        if (playback is not null)
+            IgnoreWinRtFailure(() => session.Handle.PlaybackInfoChanged -= playback);
+        if (metadata is not null)
+            IgnoreWinRtFailure(() => session.Handle.MediaPropertiesChanged -= metadata);
         StopSessionRecovery(session);
         session.SessionRecoveryDelay = InitialConnectionRetryDelay;
         ResetPlaybackRetry(session);
@@ -1422,8 +1510,10 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         public MediaSession Handle { get; set; } = handle;
         public long Id { get; } = id;
         public string Source { get; set; } = source;
-        public bool PlaybackSubscribed { get; set; }
-        public bool MetadataSubscribed { get; set; }
+        public TypedEventHandler<MediaSession, PlaybackInfoChangedEventArgs>? PlaybackHandler { get; set; }
+        public TypedEventHandler<MediaSession, MediaPropertiesChangedEventArgs>? MetadataHandler { get; set; }
+        public bool PlaybackSubscribed => PlaybackHandler is not null;
+        public bool MetadataSubscribed => MetadataHandler is not null;
         public Timer? SessionRecoveryTimer { get; set; }
         public int SessionRecoveryDelay { get; set; } = InitialConnectionRetryDelay;
         public PlayState State { get; set; }

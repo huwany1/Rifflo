@@ -8,6 +8,8 @@ using PlaybackStatus = Windows.Media.Control.GlobalSystemMediaTransportControlsS
 // the real selection worker, but do not claim to simulate Windows or the private Edge service.
 namespace Windows.Foundation
 {
+    internal delegate void TypedEventHandler<in TSender, in TArgs>(TSender sender, TArgs args);
+
     internal interface IAsyncOperation<T>
     {
         Task<T> AsTask(CancellationToken token = default);
@@ -66,8 +68,8 @@ namespace Windows.Media.Control
     internal sealed class GlobalSystemMediaTransportControlsSession(string title, string? appId = "Fixture.Player")
     {
         private IAsyncOperation<Properties> operation = Operation<Properties>.Ready(new(title));
-        private Action<Session, PlaybackInfoChangedEventArgs>? playbackInfoChanged;
-        private Action<Session, MediaPropertiesChangedEventArgs>? mediaPropertiesChanged;
+        private TypedEventHandler<Session, PlaybackInfoChangedEventArgs>? playbackInfoChanged;
+        private TypedEventHandler<Session, MediaPropertiesChangedEventArgs>? mediaPropertiesChanged;
         private int sourceReads;
 
         public string? AppId { get; set; } = appId;
@@ -89,7 +91,7 @@ namespace Windows.Media.Control
             }
         }
 
-        public event Action<Session, PlaybackInfoChangedEventArgs>? PlaybackInfoChanged
+        public event TypedEventHandler<Session, PlaybackInfoChangedEventArgs>? PlaybackInfoChanged
         {
             add
             {
@@ -99,7 +101,7 @@ namespace Windows.Media.Control
             remove => playbackInfoChanged -= value;
         }
 
-        public event Action<Session, MediaPropertiesChangedEventArgs>? MediaPropertiesChanged
+        public event TypedEventHandler<Session, MediaPropertiesChangedEventArgs>? MediaPropertiesChanged
         {
             add
             {
@@ -119,6 +121,18 @@ namespace Windows.Media.Control
             return current;
         }
         public void NotifyPlayback() => playbackInfoChanged?.Invoke(this, new());
+
+        public Action CapturePlaybackEvent()
+        {
+            var notified = playbackInfoChanged;
+            return () => notified?.Invoke(this, new());
+        }
+
+        public Action CaptureMetadataEvent()
+        {
+            var notified = mediaPropertiesChanged;
+            return () => notified?.Invoke(this, new());
+        }
 
         public void ChangeMetadata(IAsyncOperation<Properties> next)
         {

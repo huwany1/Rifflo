@@ -20,6 +20,7 @@ internal static class BroadcastDemandChecks
             var profilePath = Path.Join(directory.FullName, "settings.json");
             CheckRecovery(product, application, profilePath, withBrowser: false);
             CheckRecovery(product, application, profilePath, withBrowser: true);
+            CheckDesktopOnlyPauseTail(product, application, profilePath);
         }
         finally
         {
@@ -74,6 +75,44 @@ internal static class BroadcastDemandChecks
         {
             var playing = Enum.Parse(ProductType(product, "Media.PlayState"), "Playing");
             var track = Activator.CreateInstance(ProductType(product, "Media.TrackState"), "Rifflo.Audit.NoRealSource.exe", title, "", playing)!;
+            Invoke(controller, "ApplyTrack", track);
+        }
+    }
+
+    private static void CheckDesktopOnlyPauseTail(Assembly product, Application application, string profilePath)
+    {
+        var settings = Activator.CreateInstance(ProductType(product, "Settings.AppSettings"))!;
+        settings.GetType().GetProperty("BroadcastCaptureEnabled")!.SetValue(settings, true);
+        var store = Activator.CreateInstance(ProductType(product, "Settings.SettingsStore"), profilePath)!;
+        using var controller = (IDisposable)Activator.CreateInstance(ProductType(product, "AppController"),
+            application, "Rifflo Audit", null, store, settings, null, null)!;
+        Invoke(controller, "UpdateBroadcastOutputs");
+        var desktop = (Window)ReadField(controller, "_real")!;
+        var spectrum = ReadField(controller, "_broadcastSpectrum")!;
+        Require(NativeHandle(ReadField(controller, "_broadcast")!) != 0, "The test must start with a native capture window.");
+        ApplyTrack("Playing", Stopwatch.GetTimestamp(), desktopTail: false);
+        Require(desktop.IsVisible && Playback() == "Playing", "Playback should begin on both outputs.");
+
+        var pausedAt = Stopwatch.GetTimestamp();
+        ApplyTrack("Paused", pausedAt, desktopTail: false);
+        Require(desktop.IsVisible && Playback() == "Paused", "A current paused title should remain paused on the broadcast output.");
+        ApplyTrack("Paused", pausedAt, desktopTail: true);
+        Require(desktop.IsVisible && Playback() == "Waiting",
+            "When session metadata becomes empty, only the desktop should retain the caption during its pause tail.");
+        var status = (string)controller.GetType().GetMethod("GetStatusText", Instance)!.Invoke(controller, null)!;
+        Require(status.StartsWith("等待支持系统媒体信息的播放器", StringComparison.Ordinal),
+            "A desktop-only pause tail must not keep a stale current title in settings status.");
+        Console.WriteLine("Desktop-only pause tail and broadcast waiting state checks passed.");
+
+        string Playback() => spectrum.GetType().GetProperty("Playback")!.GetValue(spectrum)!.ToString()!;
+
+        void ApplyTrack(string state, long timestamp, bool desktopTail)
+        {
+            var trackType = ProductType(product, "Media.TrackState");
+            var playback = Enum.Parse(ProductType(product, "Media.PlayState"), state);
+            var track = Activator.CreateInstance(trackType, "Rifflo.Audit.NoRealSource.exe", "Same caption", "", playback)!;
+            trackType.GetProperty("ObservedAt", Instance)!.SetValue(track, timestamp);
+            trackType.GetProperty("IsPauseTailCaption", Instance)!.SetValue(track, desktopTail);
             Invoke(controller, "ApplyTrack", track);
         }
     }

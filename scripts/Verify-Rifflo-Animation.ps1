@@ -39,7 +39,6 @@ $script:ownedProcesses = [Collections.Generic.List[Diagnostics.Process]]::new()
 $script:assertions = [Collections.Generic.List[object]]::new()
 $script:summaries = [Collections.Generic.List[object]]::new()
 $script:tempDir = Join-Path ([IO.Path]::GetTempPath()) ('RiffloAnimation-' + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $script:tempDir | Out-Null
 $script:settingsPath = Join-Path $script:tempDir 'settings.json'
 $script:diagPath = Join-Path $script:tempDir 'diagnostics.json'
 $script:rifflo = $null
@@ -910,7 +909,13 @@ function Test-DesktopAnimation {
     Stop-AnimationPlayback
 }
 
+$evidenceLock = Open-VerificationEvidenceLock $EvidenceDirectory 'animation verification run'
 try {
+    foreach ($name in 'environment.json', 'error.json', 'assertions.json', 'summaries.json', 'display.json', 'preflight.json',
+        'comparisons.json', 'composed-desktop.json') {
+        [IO.File]::Delete((Join-Path $EvidenceDirectory $name))
+    }
+    New-Item -ItemType Directory -Path $script:tempDir | Out-Null
     if (!(Test-Path -LiteralPath $script:exe)) { throw "The published Rifflo executable was not found at $script:exe." }
     $fixtureProject = Join-Path $repo 'tests\Rifflo.PlaybackFixture\Rifflo.PlaybackFixture.csproj'
     $script:fixture = Join-Path (Split-Path $fixtureProject) 'bin\Release\net10.0-windows10.0.26100.0\Rifflo.PlaybackFixture.exe'
@@ -1021,13 +1026,17 @@ try {
     Save-Evidence 'error.json' @{ message = $_.Exception.Message; stack = $_.ScriptStackTrace }
     throw
 } finally {
-    Save-Evidence 'assertions.json' $script:assertions.ToArray()
-    Save-Evidence 'summaries.json' $script:summaries.ToArray()
-    foreach ($process in $script:ownedProcesses) { Stop-TestProcess $process }
-    $resolved = (Resolve-Path -LiteralPath $script:tempDir).Path
-    $temp = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).Path
-    if ((Split-Path -Parent $resolved).TrimEnd('\') -eq $temp.TrimEnd('\') -and (Split-Path -Leaf $resolved) -like 'RiffloAnimation-*') {
-        Remove-Item -LiteralPath $resolved -Recurse -ErrorAction SilentlyContinue
-    }
+    try {
+        Save-Evidence 'assertions.json' $script:assertions.ToArray()
+        Save-Evidence 'summaries.json' $script:summaries.ToArray()
+        foreach ($process in $script:ownedProcesses) { Stop-TestProcess $process }
+        if ([IO.Directory]::Exists($script:tempDir)) {
+            $resolved = (Resolve-Path -LiteralPath $script:tempDir).Path
+            $temp = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).Path
+            if ((Split-Path -Parent $resolved).TrimEnd('\') -eq $temp.TrimEnd('\') -and (Split-Path -Leaf $resolved) -like 'RiffloAnimation-*') {
+                Remove-Item -LiteralPath $resolved -Recurse -ErrorAction SilentlyContinue
+            }
+        }
+    } finally { $evidenceLock.Dispose() }
 }
 if (@($script:assertions | Where-Object passed -EQ $false).Count -gt 0) { exit 2 }

@@ -124,6 +124,7 @@ static void CheckProcessSnapshot()
     Require(!verified.IsInvalid && stale.IsInvalid && reused.IsInvalid && unknown.IsInvalid,
         "A fresh handle must confirm the snapshotted PID and generation, even when wall time matches.");
 
+    var beforeChild = ProcessSnapshot.ReadIdentityBoundary();
     using var child = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /q /c set /p riffloIdentityCheck=")
     {
         CreateNoWindow = true,
@@ -142,6 +143,11 @@ static void CheckProcessSnapshot()
         Require(childIdentity!.ParentId == selfPid && self.StartsBefore(childIdentity),
             "The real child must belong to the current process generation.");
 
+        var earlierSessions = ProcessSnapshot.Read("", [new(selfPid, false), new(childPid, false)], sessionReadBoundary: beforeChild);
+        Require(earlierSessions[selfPid].Generation == self.Generation &&
+            earlierSessions[childPid] is { CreatedAt: 0, Generation.IsKnown: false },
+            "A session observed earlier must not acquire a PID's newer generation even when the process snapshot can verify that generation.");
+
         // Keep its handle open after exit so the same PID cannot refer to a replacement.
         using var childHandle = ProcessSnapshot.OpenVerified(childIdentity);
         Require(!childHandle.IsInvalid, "The running child must validate.");
@@ -155,7 +161,7 @@ static void CheckProcessSnapshot()
         child.StandardInput.Close();
         child.WaitForExit(5000);
     }
-    Console.WriteLine("Process snapshots verified boot-relative generation stability, ancestry, and rejection of stale, reused, unknown, and exited identities.");
+    Console.WriteLine("Process snapshots verified boot-relative generation stability, session observation boundaries, ancestry, and rejection of stale, reused, unknown, and exited identities.");
 
     static ProcessIdentity Read(uint pid) => ProcessSnapshot.Read("", [new(pid, false)])[pid];
 }

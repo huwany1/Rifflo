@@ -22,12 +22,18 @@ internal static class ProcessSnapshot
     private static readonly Guid PropertyStoreId = new("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
     private static readonly PropertyKey AppIdKey = new(new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), 5);
 
-    public static Dictionary<uint, ProcessIdentity> Read(string source, IReadOnlyList<ActiveAudioSession> audio,
-        IReadOnlyList<string>? competitors = null)
+    public static ulong ReadIdentityBoundary()
     {
-        // Both readings use coarse interrupt time. A process from the boundary tick
-        // is ambiguous and can be verified by a later inspection.
-        QueryInterruptTime(out var snapshotStarted);
+        QueryInterruptTime(out var current);
+        return current;
+    }
+
+    public static Dictionary<uint, ProcessIdentity> Read(string source, IReadOnlyList<ActiveAudioSession> audio,
+        IReadOnlyList<string>? competitors = null, ulong? sessionReadBoundary = null)
+    {
+        // A process created during the session or process read could have reused a
+        // PID in that observation. Coarse clock ties can be verified on the next read.
+        var identityBoundary = sessionReadBoundary ?? ReadIdentityBoundary();
         using var snapshot = CreateToolhelp32Snapshot(2, 0);
         if (snapshot.IsInvalid)
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
@@ -82,7 +88,7 @@ internal static class ProcessSnapshot
                 var identity = new ProcessIdentity(id, process.ParentId, 0, "", "", "", ids, process.Executable);
                 using var handle = OpenProcess(QueryLimited | Synchronize, false, id);
                 if (!handle.IsInvalid && GetProcessTimes(handle, out var created, out _, out _, out _) && created > 0 &&
-                    ReadGeneration(handle, id, ref telemetry) is var generation && generation.Predates(snapshotStarted))
+                    ReadGeneration(handle, id, ref telemetry) is var generation && generation.Predates(identityBoundary))
                 {
                     var image = ReadImagePath(handle);
                     if (string.Equals(System.IO.Path.GetFileName(image), process.Executable, StringComparison.OrdinalIgnoreCase) &&

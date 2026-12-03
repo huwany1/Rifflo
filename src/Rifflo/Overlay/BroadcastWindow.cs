@@ -23,7 +23,7 @@ internal sealed class BroadcastWindow : IDisposable
     private readonly Border _canvas;
     private readonly Func<BroadcastNativeWindow> _createNativeWindow;
     private readonly RenderTargetBitmap _frame = new(Width, Height, 96, 96, PixelFormats.Pbgra32);
-    private (BroadcastPlayback State, string Title, string Artist, string Source, long Revision) _caption;
+    private (BroadcastPlayback State, string Title, string Artist, string Source, long Revision, long SessionId) _caption;
     private BroadcastNativeWindow? _window;
     private BroadcastChromaMatte? _chromaMatte;
     private int[]? _keyPixels;
@@ -77,20 +77,21 @@ internal sealed class BroadcastWindow : IDisposable
         QueueRender();
     }
 
-    public void SetPlayback(BroadcastPlayback playback, string title = "", string artist = "", string source = "", long revision = 0)
+    public void SetPlayback(BroadcastPlayback playback, string title = "", string artist = "", string source = "", long revision = 0,
+        long sessionId = 0)
     {
         var caption = playback switch
         {
-            BroadcastPlayback.Playing => (playback, title, artist, source, revision),
-            BroadcastPlayback.Paused => (playback, "音乐已暂停", "", "", 0L),
-            _ => (BroadcastPlayback.Waiting, "等待播放", "", "", 0L)
+            BroadcastPlayback.Playing => (playback, title, artist, source, revision, sessionId),
+            BroadcastPlayback.Paused => (playback, "音乐已暂停", "", "", 0L, 0L),
+            _ => (BroadcastPlayback.Waiting, "等待播放", "", "", 0L, 0L)
         };
         if (caption == _caption)
             return;
 
         _caption = caption;
         _surface.Caption.SetTrack(_caption.Title, _caption.Artist, _caption.Source, _caption.Revision,
-            marqueeEnabled: _caption.State == BroadcastPlayback.Playing);
+            marqueeEnabled: _caption.State == BroadcastPlayback.Playing, sessionId: _caption.SessionId);
         QueueRender();
     }
 

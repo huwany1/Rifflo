@@ -1,14 +1,20 @@
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Win32.SafeHandles;
 
 namespace Rifflo.Settings;
 
 public sealed class SettingsStore(string path)
 {
     internal const int MaxLegacyWindowsPath = 260;
+    private const uint DeleteAccess = 0x00010000;
+    private const uint BackupSemantics = 0x02000000;
+    private const uint OpenReparsePoint = 0x00200000;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
-    private readonly string _path = Path.GetFullPath(path);
+    private readonly string _path = ExpandFileAlias(Path.GetFullPath(path));
 
     internal static string DefaultPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Rifflo", "settings.json");
 
@@ -20,7 +26,13 @@ public sealed class SettingsStore(string path)
             return DefaultPath;
         if (string.IsNullOrWhiteSpace(overridePath))
             throw new ArgumentException("An explicit settings path cannot consist only of whitespace.", nameof(overridePath));
-        return Path.GetFullPath(overridePath);
+
+        var fullPath = Path.GetFullPath(overridePath);
+        var fileName = Path.GetFileName(fullPath.AsSpan());
+        if (fileName.IsEmpty || fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new ArgumentException("An explicit settings path must name a file entry.", nameof(overridePath));
+
+        return ExpandFileAlias(fullPath);
     }
 
     public static SettingsStore ForCurrentUser() => new(CurrentUserPath);
@@ -61,6 +73,22 @@ public sealed class SettingsStore(string path)
 
         try { return Path.GetFullPath(ordinary) == ordinary ? ordinary : path; }
         catch (Exception error) when (error is ArgumentException or IOException) { return path; }
+    }
+
+    internal static string ExpandFileAlias(string path)
+    {
+        if (!OperatingSystem.IsWindows())
+            return path;
+
+        var fileName = Path.GetFileName(path);
+        // Only a DOS 8.3 name can be an alias. The lookup returns the entry itself, including for symbolic links.
+        if (fileName.Length is 0 or > 12 || fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            return path;
+
+        var entry = FindFileEntry(path);
+        return entry.ShortName is { Length: > 0 } && string.Equals(fileName, entry.ShortName, StringComparison.OrdinalIgnoreCase)
+            ? Path.Join(Path.GetDirectoryName(path), entry.Name)
+            : path;
     }
 
     private static bool IsOrdinaryPathSegment(string segment)
@@ -106,7 +134,10 @@ public sealed class SettingsStore(string path)
                 JsonSerializer.Serialize(file, settings.Normalize(), Json);
                 file.Flush(flushToDisk: true);
             }
+            var shortName = OperatingSystem.IsWindows() ? FindFileEntry(_path).ShortName : null;
             File.Move(temporary, _path, overwrite: true);
+            if (shortName is { Length: > 0 })
+                RestoreShortName(_path, shortName);
             return true;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -119,6 +150,64 @@ public sealed class SettingsStore(string path)
             return false;
         }
     }
+
+    private static FindFileData FindFileEntry(string path)
+    {
+        using var find = FindFirstFile(DirectoryAccessPath(path), out var data);
+        return find.IsInvalid ? default : data;
+    }
+
+    private static void RestoreShortName(string path, string shortName)
+    {
+        if (string.Equals(FindFileEntry(path).ShortName, shortName, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        // Saving the long name has already succeeded. The original alias may require filesystem support to restore.
+        using var file = OpenWindowsPath(path, DeleteAccess, OpenReparsePoint);
+        if (!file.IsInvalid)
+            SetFileShortName(file, shortName);
+    }
+
+    internal static SafeFileHandle OpenWindowsPath(string path, uint access = 0, uint flags = 0) =>
+        CreateFile(DirectoryAccessPath(path), access, FileShare.ReadWrite | FileShare.Delete,
+            0, FileMode.Open, BackupSemantics | flags, 0);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct FindFileData
+    {
+        internal FileAttributes Attributes;
+        internal FILETIME CreationTime;
+        internal FILETIME LastAccessTime;
+        internal FILETIME LastWriteTime;
+        internal uint FileSizeHigh;
+        internal uint FileSizeLow;
+        internal uint Reserved0;
+        internal uint Reserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = MaxLegacyWindowsPath)]
+        internal string? Name;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+        internal string? ShortName;
+    }
+
+    private sealed class FindFileHandle() : SafeHandleZeroOrMinusOneIsInvalid(ownsHandle: true)
+    {
+        protected override bool ReleaseHandle() => FindClose(handle);
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "FindFirstFileW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern FindFileHandle FindFirstFile(string path, out FindFileData data);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool FindClose(nint handle);
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern SafeFileHandle CreateFile(string path, uint access, FileShare share, nint securityAttributes,
+        FileMode creationDisposition, uint flags, nint template);
+
+    [DllImport("kernel32.dll", EntryPoint = "SetFileShortNameW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetFileShortName(SafeFileHandle file, string name);
 }
 
 // Consume the whole value before converting so an incompatible field cannot discard the other settings.

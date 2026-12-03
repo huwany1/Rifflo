@@ -32,6 +32,10 @@ internal interface IAudioSource : IDisposable
         bool includeOwnershipEvidence, BrowserMediaOwner? browserOwner, CancellationToken token);
 }
 
+internal sealed class AudioOutputUnavailableException() : InvalidOperationException("No active audio output device.")
+{
+}
+
 internal delegate void AudioPacket(ReadOnlySpan<byte> data, bool silent, bool discontinuity, long capturedAt);
 
 internal interface IAudioRecorder : IAsyncDisposable
@@ -635,7 +639,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
 
             var received = currentCapture.LastPacket;
             var deadline = received == long.MinValue
-                ? currentCapture.StartedAt + timing.FirstPacketGrace
+                ? currentCapture.PacketWaitStartedAt + timing.FirstPacketGrace
                 : received + timing.PacketGrace;
             if (now >= deadline)
             {
@@ -860,7 +864,8 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
                 });
                 return await pending.WaitAsync(TimeSpan.FromMilliseconds(budget), request.Token).ConfigureAwait(false);
             }
-            catch
+            // An empty inventory can still deliver an endpoint-arrival notification.
+            catch (Exception error) when (error is not AudioOutputUnavailableException)
             {
                 cancellation.Cancel();
                 source = null;
@@ -1047,7 +1052,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
         public long SampleGeneration => Volatile.Read(ref sampleGeneration);
         public SpectrumAnalyzer Analyzer { get; } = new();
         private SpectrumEnvelope Envelope { get; set; } = null!;
-        public long StartedAt { get; private set; }
+        public long PacketWaitStartedAt { get; private set; }
         public long LastPacket => Volatile.Read(ref lastPacket);
         public bool IsApproved => Volatile.Read(ref approvedEpoch) == request.Evidence &&
             Volatile.Read(ref stopped) == 0 && request.IsCurrent && browserOwner?.IsCurrent != false;
@@ -1068,7 +1073,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
             recorder.Packet += OnPacket;
             recorder.Stopped += OnStopped;
             recorder.Start();
-            StartedAt = Environment.TickCount64;
+            PacketWaitStartedAt = Environment.TickCount64;
         }
 
         public bool Matches(AudioMatch match) => match.Process is { } target && SameInstance(Process, target) &&
@@ -1105,6 +1110,8 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
                     samplesInvalidatedAt = 0;
                     awaitFreshTimestamp = true;
                     samplesSuspended = false;
+                    PacketWaitStartedAt = Environment.TickCount64;
+                    Volatile.Write(ref lastPacket, long.MinValue);
                 }
                 if (playingAt != 0)
                     owner.EmitTrace("AudioResumeVerified", this);

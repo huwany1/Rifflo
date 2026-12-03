@@ -9,7 +9,6 @@ namespace Rifflo.Settings;
 internal static class SettingsInstanceIdentity
 {
     internal const string DefaultName = @"Local\Rifflo.ebb9f26fd18a4bf091d3933224eee542";
-    private const uint BackupSemantics = 0x02000000;
     private const uint FileCaseSensitiveInfo = 23;
     private const uint CaseSensitiveDirectory = 1;
     private const int FileNotFound = 2;
@@ -32,7 +31,8 @@ internal static class SettingsInstanceIdentity
     {
         if (OperatingSystem.IsWindows() && !Path.EndsInDirectorySeparator(path))
         {
-            // Save replaces the named file entry. Follow aliases in its parent directories only.
+            // Save replaces the named file entry. Expand its short name without following the final link.
+            path = SettingsStore.ExpandFileAlias(path);
             for (var directory = Path.GetDirectoryName(path.AsSpan()); !directory.IsEmpty; directory = Path.GetDirectoryName(directory))
             {
                 using var handle = OpenDirectory(directory);
@@ -98,7 +98,7 @@ internal static class SettingsInstanceIdentity
     }
 
     private static SafeFileHandle OpenDirectory(ReadOnlySpan<char> directory) =>
-        CreateFile(SettingsStore.DirectoryAccessPath(directory.ToString()), 0, FileShare.ReadWrite | FileShare.Delete, 0, FileMode.Open, BackupSemantics, 0);
+        SettingsStore.OpenWindowsPath(directory.ToString());
 
     private static bool UsesCaseSensitiveNames(SafeFileHandle directory) =>
         GetFileInformationByHandleEx(directory, FileCaseSensitiveInfo, out var flags, sizeof(uint)) &&
@@ -116,10 +116,6 @@ internal static class SettingsInstanceIdentity
 
         return length > 0 && length < buffer.Capacity ? buffer.ToString() : null;
     }
-
-    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-    private static extern SafeFileHandle CreateFile(string path, uint access, FileShare share, nint securityAttributes,
-        FileMode creationDisposition, uint flags, nint template);
 
     [DllImport("kernel32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

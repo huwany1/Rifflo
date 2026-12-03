@@ -62,7 +62,8 @@ internal sealed class OverlayWindow : Window
     public double[] GetRenderedBarHeights() => _spectrum.IsVisible ? _spectrum.RenderedBarHeights.ToArray() : [];
     private bool PositionLocked => _appearance?.PositionLocked == true;
 
-    public void SetTrack(string title, string artist, string source = "", long revision = 0) => _caption.SetTrack(title, artist, source, revision);
+    public void SetTrack(string title, string artist, string source = "", long revision = 0, long sessionId = 0) =>
+        _caption.SetTrack(title, artist, source, revision, sessionId: sessionId);
     public void SetBands(ReadOnlySpan<float> bands) => _spectrum.SetBands(bands);
 
     public void SetSpectrumVisible(bool visible) => _spectrum.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;

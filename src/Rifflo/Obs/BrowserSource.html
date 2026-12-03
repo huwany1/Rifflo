@@ -49,6 +49,9 @@ let probe;
 let retry;
 let watchdog;
 let lastMessage;
+const obs = window.obsstudio;
+let sourceVisible = !obs || !document.hidden;
+let pageShown = false;
 
 const workers = navigator.serviceWorker;
 let offlineRegistrationPending = false;
@@ -67,6 +70,10 @@ function registerOfflineShell() {
 }
 registerOfflineShell();
 
+function wantsStream() {
+    return pageShown && sourceVisible;
+}
+
 function disconnect(connection) {
     if (socket !== connection) return;
     socket = undefined;
@@ -74,11 +81,11 @@ function disconnect(connection) {
     hasFrame = false;
     context.clearRect(0, 0, canvas.width, canvas.height);
     connection.close();
-    retry = setTimeout(connect, 500);
+    if (wantsStream()) retry = setTimeout(connect, 500);
 }
 
 async function connect() {
-    if (socket || probe) return;
+    if (!wantsStream() || socket || probe) return;
 
     // Check availability over HTTP to avoid Chromium's failed WebSocket handshake throttling.
     const request = new AbortController();
@@ -128,12 +135,36 @@ async function connect() {
     connection.onclose = connection.onerror = () => disconnect(connection);
 }
 
-window.addEventListener("pagehide", () => {
-    probe?.abort();
-    probe = undefined;
-    if (socket) disconnect(socket);
+function updateConnection() {
     clearTimeout(retry);
+    retry = undefined;
+    if (wantsStream()) return connect();
+
+    const request = probe;
+    probe = undefined;
+    request?.abort();
+    if (socket) disconnect(socket);
+}
+
+window.addEventListener("pagehide", () => {
+    pageShown = false;
+    updateConnection();
 });
-window.addEventListener("pageshow", connect);
+window.addEventListener("pageshow", () => {
+    pageShown = true;
+    return updateConnection();
+});
+
+if (obs) {
+    // OBS can retain the page when a source stops showing. Don't keep a frame slot for it.
+    function setSourceVisible(visible) {
+        if (typeof visible !== "boolean" || sourceVisible === visible) return;
+        sourceVisible = visible;
+        updateConnection();
+    }
+    window.addEventListener("obsSourceVisibleChanged", event => setSourceVisible(event.detail?.visible));
+    obs.onVisibilityChange = setSourceVisible; // Older OBS browser plugins use this callback.
+    document.addEventListener("visibilitychange", () => setSourceVisible(!document.hidden));
+}
 </script>
 </html>

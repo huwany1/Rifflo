@@ -138,3 +138,169 @@ test("the OBS watchdog uses elapsed time when the system clock changes", async (
     sockets[1].onmessage({ data: frame });
     assert.ok(canvasHasFrame, "The replacement connection draws again.");
 });
+
+function visibilityFixture({ obs = true, hidden = false, openSockets = new Set(), fetch } = {}) {
+    const width = 640;
+    const height = 128;
+    const sockets = [];
+    const windowEvents = new Map();
+    const documentEvents = new Map();
+    const timers = new Map();
+    const probes = [];
+    let timerId = 0;
+    let canvasHasFrame = false;
+    const context = {
+        createImageData: () => ({ data: new Uint8Array(width * height * 4) }),
+        putImageData() { canvasHasFrame = true; },
+        clearRect() { canvasHasFrame = false; }
+    };
+    const canvas = { width, height, getContext: () => context, addEventListener() {} };
+    const document = {
+        hidden,
+        getElementById: () => canvas,
+        addEventListener: (name, handler) => documentEvents.set(name, handler)
+    };
+    const obsstudio = obs ? {} : undefined;
+
+    runInNewContext(script, {
+        AbortController,
+        ArrayBuffer,
+        WebSocket: class {
+            messages = [];
+            constructor() { sockets.push(this); openSockets.add(this); }
+            send(message) { this.messages.push(message); }
+            close() { openSockets.delete(this); }
+        },
+        document,
+        navigator: {},
+        window: { obsstudio, addEventListener: (name, handler) => windowEvents.set(name, handler) },
+        location: { host: "127.0.0.1:47831" },
+        performance: { now: () => 0 },
+        fetch: async (_, { signal }) => {
+            probes.push(signal);
+            return fetch ? fetch(signal) : readiness(openSockets.size < 8);
+        },
+        setTimeout(callback, delay) {
+            const id = ++timerId;
+            timers.set(id, { callback, delay });
+            return id;
+        },
+        clearTimeout: id => timers.delete(id),
+        setInterval: () => 1,
+        clearInterval() {}
+    });
+
+    return {
+        probes, sockets, timers, obsstudio,
+        get canvasHasFrame() { return canvasHasFrame; },
+        frame(socket) { socket.onmessage({ data: new ArrayBuffer(width * height * 4) }); },
+        windowEvent(name, detail) { return windowEvents.get(name)?.({ detail }); },
+        documentHidden(hidden) {
+            document.hidden = hidden;
+            return documentEvents.get("visibilitychange")?.();
+        }
+    };
+}
+
+function readiness(available = true) {
+    return {
+        status: 204,
+        headers: { get: name => name === "X-Rifflo-Obs-Frame-Available" && !available ? "0" : "1" }
+    };
+}
+
+test("a hidden OBS source releases a frame slot to the next scene", async () => {
+    const openSockets = new Set();
+    const original = Array.from({ length: 8 }, () => visibilityFixture({ openSockets }));
+    for (const source of original) await source.windowEvent("pageshow");
+    assert.equal(openSockets.size, 8);
+
+    const incoming = visibilityFixture({ openSockets, hidden: true });
+    await incoming.windowEvent("pageshow");
+    assert.equal(incoming.probes.length, 0, "A preloaded, initially hidden OBS page doesn't request frames.");
+    await incoming.windowEvent("obsSourceVisibleChanged", { visible: true });
+    await setImmediate();
+    assert.equal(incoming.sockets.length, 0, "The next scene may start showing before the outgoing source is hidden.");
+    const [[retryId, retry]] = incoming.timers;
+    assert.equal(retry.delay, 500);
+
+    const shared = original[0];
+    const sharedConnection = shared.sockets[0];
+    sharedConnection.onopen();
+    shared.frame(sharedConnection);
+    // The shared source is still showing in another scene or dock while program activity changes.
+    await shared.windowEvent("obsSourceActiveChanged", { active: false });
+    await shared.windowEvent("obsSceneChanged", { name: "Another scene" });
+    await shared.windowEvent("obsSourceVisibleChanged", { visible: true });
+    await shared.windowEvent("obsSourceVisibleChanged", { active: false });
+    assert.ok(openSockets.has(sharedConnection) && shared.canvasHasFrame);
+    assert.equal(shared.probes.length, 1, "A duplicate visible event does not reconnect a shared source.");
+
+    const outgoing = original[1];
+    const outgoingConnection = outgoing.sockets[0];
+    outgoingConnection.onopen();
+    outgoing.frame(outgoingConnection);
+    await outgoing.windowEvent("obsSourceVisibleChanged", { visible: false });
+    assert.ok(!openSockets.has(outgoingConnection) && !outgoing.canvasHasFrame);
+    assert.equal(outgoing.timers.size, 0, "A hidden source has no reconnect timer.");
+    outgoing.frame(outgoingConnection);
+    assert.ok(!outgoing.canvasHasFrame, "Late data from the hidden connection cannot restore its frame.");
+
+    incoming.timers.delete(retryId);
+    await retry.callback();
+    const replacement = incoming.sockets[0];
+    assert.ok(openSockets.has(replacement) && openSockets.size === 8, "The newly visible source acquires the released slot.");
+    replacement.onopen();
+    incoming.frame(replacement);
+    assert.ok(incoming.canvasHasFrame);
+    assert.deepEqual(replacement.messages, ["ready", "ack"]);
+});
+
+test("OBS hide or navigation cancels readiness, including in older OBS hosts", async () => {
+    const respond = [];
+    const source = visibilityFixture({ fetch: () => new Promise(resolve => respond.push(resolve)) });
+    const first = source.windowEvent("pageshow");
+    assert.equal(source.probes.length, 1);
+    // The callback predates the custom event and still works if DOM visibility does not change.
+    source.obsstudio.onVisibilityChange?.(false);
+    assert.ok(source.probes[0].aborted, "Hiding cancels a pending readiness request immediately.");
+
+    source.obsstudio.onVisibilityChange?.(true);
+    assert.equal(source.probes.length, 2, "Becoming visible does not wait for the cancelled request.");
+    respond[0](readiness());
+    await first;
+    assert.equal(source.sockets.length, 0, "A stale successful response cannot create a socket.");
+    respond[1](readiness());
+    await setImmediate();
+    assert.equal(source.sockets.length, 1);
+
+    source.windowEvent("pagehide");
+    source.obsstudio.onVisibilityChange?.(false);
+    source.obsstudio.onVisibilityChange?.(true);
+    assert.equal(source.probes.length, 2, "No host event can reconnect a page until it is shown again.");
+    assert.equal(source.timers.size, 0);
+
+    const restored = source.windowEvent("pageshow");
+    respond[2](readiness());
+    await restored;
+    assert.equal(source.sockets.length, 2, "A cached page can still reconnect after pageshow.");
+});
+
+test("DOM visibility is a fallback in OBS and leaves ordinary background tabs connected", async () => {
+    const openSockets = new Set();
+    const source = visibilityFixture({ openSockets });
+    await source.windowEvent("pageshow");
+    source.documentHidden(true);
+    assert.equal(openSockets.size, 0);
+    source.documentHidden(false);
+    await setImmediate();
+    assert.equal(openSockets.size, 1);
+
+    const tab = visibilityFixture({ obs: false, hidden: true, openSockets });
+    await tab.windowEvent("pageshow");
+    assert.equal(openSockets.size, 2, "Ordinary browser tabs may connect while in the background.");
+    tab.documentHidden(false);
+    tab.documentHidden(true);
+    await tab.windowEvent("obsSourceVisibleChanged", { visible: false });
+    assert.ok(openSockets.has(tab.sockets[0]), "Backgrounding ordinary tabs cannot disconnect the source.");
+});

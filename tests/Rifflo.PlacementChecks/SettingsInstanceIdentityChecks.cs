@@ -23,6 +23,8 @@ internal static class SettingsInstanceIdentityChecks
             CheckOrdinaryCaseFolding(temporary.FullName, ordinary);
             CheckLiteralDirectorySuffixes(temporary.FullName);
             CheckDeviceNamedParentDirectory(temporary.FullName, ordinary);
+            CheckFilesWithShortNames(temporary.FullName, ordinary);
+            CheckInvalidSettingsDestinations(temporary.FullName);
 
             var sensitive = Directory.CreateDirectory(Path.Join(temporary.FullName, "Sensitive")).FullName;
             if (!SetCaseSensitivity(sensitive, enabled: true))
@@ -185,7 +187,66 @@ internal static class SettingsInstanceIdentityChecks
         Console.WriteLine("PASS  Settings paths can save through a directory with a DOS device name");
     }
 
+    private static void CheckFilesWithShortNames(string directory, string defaultPath)
+    {
+        var path = Path.Join(directory, "Long Settings Profile.json");
+        const string shortName = "RFLONG~1.JSO";
+        var shortPath = Path.Join(directory, shortName);
+        var extendedShortPath = @"\\?\" + shortPath;
+        var store = new SettingsStore(path);
+        var original = AppSettings.Defaults with { FontSize = 29 };
+        Require(store.Save(original), "Could not prepare the long settings filename.");
+        if (!RunFsUtil("file", "setshortname", path, shortName) || !File.Exists(extendedShortPath))
+        {
+            Console.WriteLine("SKIP  Settings short-name checks require Windows support for short filenames in this directory");
+            return;
+        }
+
+        var name = SettingsInstanceIdentity.Get(path, defaultPath).Name;
+        Require(SettingsStore.ResolveCurrentUserPath(extendedShortPath) == @"\\?\" + path &&
+            SettingsInstanceIdentity.Get(extendedShortPath, defaultPath).Name == name &&
+            SettingsInstanceIdentity.Get(shortPath, defaultPath).Name == name &&
+            SettingsInstanceIdentity.Get(extendedShortPath, path).Name == SettingsInstanceIdentity.DefaultName,
+            "The short filename and the long filename must use the same app instance.");
+
+        var changed = original with { FontSize = 31 };
+        var shortStore = new SettingsStore(extendedShortPath);
+        Require(shortStore.Load() == original && shortStore.Save(changed) && store.Load() == changed,
+            "Saving through an extended short filename must update the canonical file without removing its long name.");
+        Require(new SettingsStore(extendedShortPath).Load() == changed &&
+            SettingsInstanceIdentity.Get(extendedShortPath, defaultPath).Name == name,
+            "Opening the short filename again must load the same app instance and saved settings.");
+
+        Require(store.Save(original) && new SettingsStore(extendedShortPath).Load() == original,
+            "Saving through the long filename must preserve access through the short filename.");
+        Console.WriteLine("PASS  Settings short filenames share the original file and instance before and after atomic saves");
+    }
+
+    private static void CheckInvalidSettingsDestinations(string directory)
+    {
+        foreach (var path in new[] { Path.Join(directory, "NUL"), Path.Join(directory, "Profile.json:config") })
+        {
+            try
+            {
+                SettingsStore.ResolveCurrentUserPath(path);
+                throw new InvalidOperationException($"A settings override that cannot be saved was accepted: {path}");
+            }
+            catch (ArgumentException) { }
+        }
+
+        var literalFile = @"\\?\" + Path.Join(directory, "NUL");
+        var literalStore = new SettingsStore(SettingsStore.ResolveCurrentUserPath(literalFile));
+        var expected = AppSettings.Defaults with { FontSize = 30 };
+        Require(literalStore.Save(expected) && literalStore.Load() == expected,
+            "An explicitly extended DOS name can still refer to an ordinary file.");
+        File.Delete(literalFile);
+        Console.WriteLine("PASS  Settings overrides reject a DOS device and a named stream while allowing literal extended names");
+    }
+
     private static bool SetCaseSensitivity(string path, bool enabled)
+        => RunFsUtil("file", "SetCaseSensitiveInfo", path, enabled ? "enable" : "disable");
+
+    private static bool RunFsUtil(params string[] arguments)
     {
         var startInfo = new ProcessStartInfo(Path.Join(Environment.SystemDirectory, "fsutil.exe"))
         {
@@ -194,7 +255,7 @@ internal static class SettingsInstanceIdentityChecks
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
-        foreach (var argument in new[] { "file", "SetCaseSensitiveInfo", path, enabled ? "enable" : "disable" })
+        foreach (var argument in arguments)
             startInfo.ArgumentList.Add(argument);
         using var process = Process.Start(startInfo)!;
         process.WaitForExit();
