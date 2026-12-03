@@ -34,6 +34,21 @@ try {
         }
         Write-Output "PASS $($case.Label) resolves with spaces"
     }
+
+    $sdkProbe = Join-Path $testRoot.FullName 'SDK probe.ps1'
+    Set-Content -LiteralPath $sdkProbe @'
+[pscustomobject]@{ location = (Get-Location).Path; arguments = @($args) }
+exit 13
+'@
+    try {
+        $sdkResult = Invoke-VerificationSdk $sdkProbe build 'project with spaces.csproj' --nologo
+        $expectedRepo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+        if ($sdkResult.location -cne $expectedRepo -or ($sdkResult.arguments -join '|') -cne 'build|project with spaces.csproj|--nologo' -or
+            $LASTEXITCODE -ne 13 -or (Get-Location).Path -cne $testRoot.FullName) {
+            throw 'The SDK invocation must select the repository, retain its arguments and exit code, and restore the caller location.'
+        }
+        Write-Output 'PASS SDK invocation runs from the repository and preserves the caller arguments, exit code and location'
+    } finally { [IO.File]::Delete($sdkProbe) }
 } finally {
     Pop-Location
     $testRoot.Delete()

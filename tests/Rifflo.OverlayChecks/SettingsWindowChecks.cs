@@ -20,6 +20,7 @@ internal static class SettingsWindowChecks
             CheckAutomaticPlayerName(window);
             CheckWorkArea(window);
             CheckShortWorkArea(window);
+            CheckNarrowFooter(window);
             CheckPlayerMenu(window);
         }
         finally
@@ -220,6 +221,42 @@ internal static class SettingsWindowChecks
         Console.WriteLine("PASS  A 500% scaled short work area can reach every setting and the reset button");
     }
 
+    private static void CheckNarrowFooter(SettingsWindow window)
+    {
+        // A portrait 900×1600 display at 500% leaves about 169×239 DIP after taskbar and window chrome.
+        var originalDpi = VisualTreeHelper.GetDpi(window.SettingsLayout);
+        VisualTreeHelper.SetRootDpi(window.SettingsLayout, new DpiScale(5, 5));
+        window.SetSaveStatus(false);
+        MeasureSettings(window, 168.8, 238.6);
+
+        var scroll = window.SettingsOptions;
+        var status = window.SaveStatus;
+        var reset = window.ResetDefaults;
+        Require(window.SettingsFooter.Parent == window.SettingsContents && scroll.ScrollableWidth > 0,
+            "The footer must be reachable by horizontal scrolling when its controls cannot fit side by side.");
+        scroll.ScrollToBottom();
+        scroll.ScrollToLeftEnd();
+        PumpLayout();
+        var statusBounds = status.TransformToAncestor(scroll).TransformBounds(new Rect(status.RenderSize));
+        Require(status.Text.Length > 0 && statusBounds.Left >= 0 && statusBounds.Right <= scroll.ActualWidth &&
+            statusBounds.Top >= 0 && statusBounds.Bottom <= scroll.ActualHeight,
+            "The full save failure message must be visible at the left of the footer.");
+
+        scroll.ScrollToRightEnd();
+        PumpLayout();
+        var resetBounds = reset.TransformToAncestor(scroll).TransformBounds(new Rect(reset.RenderSize));
+        Require(resetBounds.Left >= 0 && resetBounds.Right <= scroll.ActualWidth &&
+            resetBounds.Top >= 0 && resetBounds.Bottom <= scroll.ActualHeight,
+            "The full reset button must be visible at the right of the footer.");
+
+        window.SetSaveStatus(true);
+        VisualTreeHelper.SetRootDpi(window.SettingsLayout, originalDpi);
+        MeasureSettings(window, 375, 300);
+        Require(window.SettingsFooter.Parent == window.SettingsLayout,
+            "The footer should return to its pinned position at the standard minimum width.");
+        Console.WriteLine("PASS  A narrow high-DPI work area can reach the full save status and reset button");
+    }
+
     private static void CheckPlayerMenu(SettingsWindow window)
     {
         const int popupWindowStyle = unchecked((int)0x80000000);
@@ -243,6 +280,26 @@ internal static class SettingsWindowChecks
         window.OptionsUpdated += window.SetSettings;
         var players = window.PreferredSource;
         PumpLayout();
+        Require(players.Focus() && players.IsKeyboardFocusWithin, "The player picker must be focused for the closed-dropdown wheel check.");
+        var scroll = window.SettingsOptions;
+        scroll.ScrollToBottom();
+        PumpLayout();
+        var previousOffset = scroll.VerticalOffset;
+        var wheel = new MouseWheelEventArgs(Mouse.PrimaryDevice, Environment.TickCount, 120)
+        {
+            RoutedEvent = Mouse.PreviewMouseWheelEvent
+        };
+        players.RaiseEvent(wheel);
+        if (!wheel.Handled)
+        {
+            wheel.RoutedEvent = Mouse.MouseWheelEvent;
+            players.RaiseEvent(wheel);
+        }
+        PumpLayout();
+        Require(players.SelectedValue is string selectedSource && selectedSource == first && scroll.VerticalOffset < previousOffset,
+            "Wheeling over a focused but closed player picker scrolls the settings and preserves the preferred source.");
+        Console.WriteLine("PASS  Mouse wheel scrolling preserves the selected player while its dropdown is closed");
+
         players.IsDropDownOpen = true;
         PumpLayout();
         PushKey(Key.Down);

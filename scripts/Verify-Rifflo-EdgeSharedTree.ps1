@@ -103,7 +103,7 @@ function Read-Phase([string]$Name, [object]$LowPage, [object]$HighPage) {
 
 try {
     if (!(Test-Path -LiteralPath $script:fixture)) {
-        & $Sdk build (Join-Path $Repo 'tests\Rifflo.PlaybackFixture\Rifflo.PlaybackFixture.csproj') -c Release --nologo
+        Invoke-VerificationSdk $Sdk build (Join-Path $Repo 'tests\Rifflo.PlaybackFixture\Rifflo.PlaybackFixture.csproj') -c Release --nologo
         if ($LASTEXITCODE) { throw 'Unable to build the existing playback fixture.' }
     }
     Invoke-PlaybackFixtureExecutable --generate $script:tempDir
@@ -111,7 +111,7 @@ try {
 
     $project = Join-Path $Repo 'tests\Rifflo.BrowserTreeProbe\BrowserTreeAudioProbe.csproj'
     $probeBuild = Join-Path $script:tempDir 'browser-probe'
-    & $Sdk build $project -c Release -o $probeBuild --artifacts-path (Join-Path $script:tempDir 'browser-probe-build') --nologo
+    Invoke-VerificationSdk $Sdk build $project -c Release -o $probeBuild --artifacts-path (Join-Path $script:tempDir 'browser-probe-build') --nologo
     if ($LASTEXITCODE) { throw 'Unable to build the independently metered browser tree probe.' }
 
     $edgePath = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'
@@ -139,15 +139,21 @@ try {
         param($s) $s.processId -eq $script:rifflo.Id -and $s.source -eq $selected.sourceAppUserModelId -and $s.spectrumMode -eq 'Live' -and $s.bands[8] -gt 0.1
     } 15
     $raw = Join-Path $EvidenceDirectory 'browser-tree-raw.jsonl'
+    [IO.File]::Delete($raw)
     $probeAssembly = Join-Path $probeBuild 'BrowserTreeAudioProbe.dll'
     $probeStart = @{
         FilePath = $Sdk; ArgumentList = @("`"$probeAssembly`"", $browser.Id, "`"$raw`"")
         WindowStyle = 'Hidden'; PassThru = $true; RedirectStandardError = Join-Path $EvidenceDirectory 'raw-probe-errors.log'
     }
+    $probeStartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
     $probe = Register-TestProcess (Start-Process @probeStart)
     $null = Wait-Observation 'process-tree probe packets arrive' {
+        if ($probe.HasExited) { throw "The browser-tree audio probe exited with code $($probe.ExitCode)." }
         if (Test-Path -LiteralPath $raw) { Get-Content -LiteralPath $raw -Tail 1 | ConvertFrom-Json }
-    } { param($s) $s.packets -gt 0 -and $s.lowAmplitude -gt 0.002 } 8
+    } {
+        param($s) $s.rootPid -eq $browser.Id -and $s.stopwatchTimestamp -ge $probeStartedAt -and
+            $s.packets -gt 0 -and $s.lowAmplitude -gt 0.002
+    } 8
     $releaseHashes = Get-RiffloReleaseHashes $script:exe
     Save-Evidence 'environment.json' @{
         osVersion = [Environment]::OSVersion.VersionString; browserVersion = (Get-Item -LiteralPath $edgePath).VersionInfo.ProductVersion
@@ -180,6 +186,7 @@ try {
     } { param($s) $s.closed } 10 | Out-Null
     Read-Phase 'competitor-closed' $lowPage $null
 
+    if ($probe.HasExited -and $probe.ExitCode -ne 0) { throw "The browser-tree audio probe exited with code $($probe.ExitCode)." }
     $rawSamples = @(Get-Content -LiteralPath $raw | ForEach-Object { $_ | ConvertFrom-Json })
     if (@($rawSamples | Where-Object { $_.stopwatchFrequency -ne [Diagnostics.Stopwatch]::Frequency }).Count -gt 0) {
         throw 'The browser audio probe and verification shell use different stopwatch frequencies.'

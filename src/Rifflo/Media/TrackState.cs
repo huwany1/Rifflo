@@ -57,7 +57,7 @@ internal struct CaptionTrackIdentity
     }
 }
 
-internal readonly record struct MediaCandidate(long Id, string Source, PlayState State, bool HasTitle = true);
+internal readonly record struct MediaCandidate(long Id, string Source, PlayState State, bool HasTitle = true, bool MediaOpened = false);
 
 internal static class MediaSelection
 {

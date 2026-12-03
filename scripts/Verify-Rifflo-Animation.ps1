@@ -916,7 +916,7 @@ try {
     $script:fixture = Join-Path (Split-Path $fixtureProject) 'bin\Release\net10.0-windows10.0.26100.0\Rifflo.PlaybackFixture.exe'
     $dotnet = Join-Path $repo '.tools\dotnet\dotnet.exe'
     if (!(Test-Path -LiteralPath $dotnet)) { $dotnet = (Get-Command dotnet).Source }
-    & $dotnet build $fixtureProject -c Release --nologo
+    Invoke-VerificationSdk $dotnet build $fixtureProject -c Release --nologo
     if ($LASTEXITCODE -ne 0) { throw 'Building the Windows playback fixture failed.' }
     Invoke-PlaybackFixtureExecutable --generate-animation $script:tempDir
     if ($LASTEXITCODE -ne 0) { throw 'Generating the varying playback fixture failed.' }

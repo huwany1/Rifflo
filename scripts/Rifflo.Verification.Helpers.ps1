@@ -138,6 +138,13 @@ function Get-PlaybackFixtureRuntime {
     if (Test-Path -LiteralPath (Join-Path $runtimeRoot 'dotnet.exe') -PathType Leaf) { return $runtimeRoot }
 }
 
+function Invoke-VerificationSdk([string]$Dotnet) {
+    # The SDK locates global.json from the working directory before it reads the project path.
+    Push-Location -LiteralPath (Join-Path $PSScriptRoot '..')
+    try { & $Dotnet @args }
+    finally { Pop-Location }
+}
+
 function Invoke-PlaybackFixtureExecutable {
     $previousRuntime = $env:DOTNET_ROOT_X64
     try {
@@ -366,7 +373,7 @@ function Get-IsolatedInstanceName {
     $placementBuild = Join-Path $script:tempDir 'placement-build'
     $runtimeRoot = Get-PlaybackFixtureRuntime
     $dotnet = if ($runtimeRoot) { Join-Path $runtimeRoot 'dotnet.exe' } else { (Get-Command dotnet).Source }
-    $name = & $dotnet run --project $placementProject -c Release --artifacts-path $placementBuild --no-launch-profile --verbosity quiet -- --instance-name $script:settingsPath |
+    $name = Invoke-VerificationSdk $dotnet run --project $placementProject -c Release --artifacts-path $placementBuild --no-launch-profile --verbosity quiet -- --instance-name $script:settingsPath |
         Select-Object -Last 1
     if ($LASTEXITCODE -ne 0 -or $name -notmatch '^Local\\Rifflo\.[0-9A-Fa-f]+\.[0-9A-F]{64}$') {
         throw 'Resolving the isolated verification profile mutex failed.'

@@ -109,3 +109,96 @@ function Invoke-RiffloInterruptedHandoffVerification {
         $script:diagPath = $previousDiagnostics
     }
 }
+
+function Invoke-RiffloActivationAcknowledgementVerification {
+    $previousSettings = $script:settingsPath
+    $previousDiagnostics = $script:diagPath
+    $directory = [IO.Directory]::CreateDirectory((Join-Path $script:tempDir 'activation-acknowledgement')).FullName
+    $script:settingsPath = Join-Path $directory 'settings.json'
+    $script:diagPath = Join-Path $directory 'diagnostics.json'
+    $owner = $busy = $activation = $handled = $null
+    $ownsOwner = $false
+    try {
+        [IO.File]::WriteAllText($script:settingsPath, '{"animationFrameRate":60}')
+        $name = Get-IsolatedInstanceName
+        $owner = [Threading.Mutex]::new($true, $name, [ref]$ownsOwner)
+        if (!$ownsOwner) { throw 'The isolated activation verification profile is already in use.' }
+        $activation = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::AutoReset, "$name.Settings")
+
+        $legacy = Start-Rifflo
+        if (!$activation.WaitOne(5000) -or !$legacy.WaitForExit(2000) -or $legacy.ExitCode -ne 0) {
+            throw 'The new launch could not activate an owner using the older handoff protocol.'
+        }
+        Add-Assertion 'new launch can still activate a legacy owner' $true @{ secondaryPid = $legacy.Id }
+
+        $busy = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, "$name.Exiting")
+        $handled = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, "$name.SettingsHandled")
+        $opening = Start-Rifflo
+        if (!$activation.WaitOne(5000) -or $opening.WaitForExit(300)) {
+            throw 'The second launch reported success before the owner handled its settings request.'
+        }
+        $another = Start-Rifflo
+        if ($activation.WaitOne(300) -or $another.HasExited) {
+            throw 'A concurrent launch sent a request before the prior request was acknowledged.'
+        }
+        $null = $handled.Set()
+        if (!$opening.WaitForExit(5000) -or $opening.ExitCode -ne 0 -or !$activation.WaitOne(3000) -or $another.WaitForExit(300)) {
+            throw 'Concurrent launches did not wait for their respective settings acknowledgements.'
+        }
+        $null = $handled.Set()
+        if (!$another.WaitForExit(2000) -or $another.ExitCode -ne 0) { throw 'The third launch did not complete after acknowledgement.' }
+        Add-Assertion 'concurrent launches wait for settings acknowledgement' $true @{ secondPid = $opening.Id; thirdPid = $another.Id }
+
+        $mixed = Start-Rifflo
+        if (!$activation.WaitOne(5000) -or $mixed.WaitForExit(300)) { throw 'A launch did not wait for the original owner.' }
+        # A legacy owner can take over the mutex without retaining either of the exiting owner's protocol events.
+        $null = $busy.Set()
+        $handled.Dispose()
+        $handled = $null
+        $busy.Dispose()
+        $busy = $null
+        if (!$activation.WaitOne(5000) -or !$mixed.WaitForExit(2000) -or $mixed.ExitCode -ne 0) {
+            throw 'The launch did not resend activation after a legacy owner took over.'
+        }
+        Add-Assertion 'waiting launch can activate a legacy replacement owner' $true @{ secondaryPid = $mixed.Id }
+
+        $busy = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, "$name.Exiting")
+        $handled = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, "$name.SettingsHandled")
+        $unanswered = Start-Rifflo
+        if (!$activation.WaitOne(5000)) { throw 'The unanswered activation request was never sent.' }
+        $dialog = Wait-Observation 'launch times out while its settings request is unanswered' {
+            [RiffloVerificationNative]::Windows($unanswered.Id) | Where-Object { $_.Visible -and $_.ClassName -eq '#32770' } |
+                Select-Object -First 1
+        } { $true }
+        if (![RiffloVerificationNative]::RequestWindowClose($dialog.Hwnd, $unanswered.Id) -or
+            !$unanswered.WaitForExit(5000) -or $unanswered.ExitCode -ne 1 -or [IO.File]::Exists($script:diagPath)) {
+            throw 'The unanswered launch did not time out while the previous owner remained alive.'
+        }
+        Add-Assertion 'unanswered launch times out without taking over a live owner' $true @{ exitCode = $unanswered.ExitCode }
+
+        $replacement = Start-Rifflo
+        if (!$activation.WaitOne(5000) -or $replacement.WaitForExit(300)) {
+            throw 'The replacement exited before the previous owner started shutting down.'
+        }
+        # The first instance starts exiting after the activation signal, before it can open settings.
+        $null = $busy.Set()
+        $owner.ReleaseMutex()
+        $ownsOwner = $false
+        $ready = Wait-Diagnostics 'unacknowledged launch takes over after the owner exits' {
+            param($s) $s.processId -eq $replacement.Id -and $s.animationFrameRate -eq 60
+        } 5
+        $null = $activation.Set() # An earlier version sends this event without waiting for acknowledgement.
+        Wait-Diagnostics 'replacement handles legacy activation' { param($s) $s.processId -eq $replacement.Id -and $s.settingsVisible } 5 | Out-Null
+        Add-Assertion 'unacknowledged launch takes over and still handles legacy activation' $true @{ replacementPid = $ready.processId }
+        if ([RiffloVerificationNative]::RequestWpfSessionEnd($replacement.Id) -eq 0 -or !$replacement.WaitForExit(3000)) {
+            Stop-TestProcess $replacement
+        }
+    } finally {
+        if ($ownsOwner) { $owner.ReleaseMutex() }
+        foreach ($handle in @($owner, $busy, $activation, $handled)) {
+            if ($null -ne $handle) { $handle.Dispose() }
+        }
+        $script:settingsPath = $previousSettings
+        $script:diagPath = $previousDiagnostics
+    }
+}

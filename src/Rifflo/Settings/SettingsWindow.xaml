@@ -99,7 +99,7 @@
         <Border x:Name="SettingsFooter" DockPanel.Dock="Bottom" Padding="20,8" BorderBrush="#DCE5F1" BorderThickness="0,1,0,0">
             <DockPanel>
                 <Button x:Name="ResetDefaults" AutomationProperties.AutomationId="ResetDefaults" Content="恢复默认设置" DockPanel.Dock="Right" Click="ResetDefaults_Click" Margin="0" />
-                <TextBlock x:Name="SaveStatus" Foreground="#526984" VerticalAlignment="Center" />
+                <TextBlock x:Name="SaveStatus" Foreground="#526984" HorizontalAlignment="Left" VerticalAlignment="Center" />
             </DockPanel>
         </Border>
         <ScrollViewer x:Name="SettingsOptions" AutomationProperties.AutomationId="SettingsOptions"
@@ -135,7 +135,7 @@
                             <TextBlock Text="直播输出底色" Style="{StaticResource Label}" />
                             <ComboBox x:Name="BroadcastBackgroundOption" AutomationProperties.Name="直播输出底色"
                                       AutomationProperties.AutomationId="BroadcastBackground"
-                                      SelectedValuePath="Tag" SelectionChanged="OptionsChanged">
+                                      SelectedValuePath="Tag" SelectionChanged="OptionsChanged" PreviewMouseWheel="ComboBoxPreviewMouseWheel">
                                 <ComboBoxItem Tag="{x:Static settings:BroadcastBackground.Transparent}" Content="透明" />
                                 <ComboBoxItem Tag="{x:Static settings:BroadcastBackground.Green}" Content="绿幕 #00FF00" />
                                 <ComboBoxItem Tag="{x:Static settings:BroadcastBackground.Magenta}" Content="品红 #FF00FF" />
@@ -155,7 +155,8 @@
                             <Grid.ColumnDefinitions><ColumnDefinition Width="106" /><ColumnDefinition /><ColumnDefinition Width="70" /></Grid.ColumnDefinitions>
                             <TextBlock Text="悬浮窗布局" Style="{StaticResource Label}" />
                             <ComboBox x:Name="LayoutOption" AutomationProperties.Name="悬浮窗布局" AutomationProperties.AutomationId="Layout"
-                                      Grid.Column="1" Grid.ColumnSpan="2" SelectedValuePath="Tag" SelectionChanged="OptionsChanged" Margin="0,0,0,6">
+                                      Grid.Column="1" Grid.ColumnSpan="2" SelectedValuePath="Tag" SelectionChanged="OptionsChanged"
+                                      PreviewMouseWheel="ComboBoxPreviewMouseWheel" Margin="0,0,0,6">
                                 <ComboBoxItem Tag="{x:Static settings:OverlayLayout.SpectrumAbove}" Content="上频谱、下歌名" />
                                 <ComboBoxItem Tag="{x:Static settings:OverlayLayout.CaptionAbove}" Content="上歌名、下频谱" />
                                 <ComboBoxItem Tag="{x:Static settings:OverlayLayout.CaptionLeft}" Content="左歌名、右频谱" />
@@ -172,7 +173,8 @@
                             </DockPanel>
                             <TextBlock Text="长文本滚动方式" Grid.Row="2" Style="{StaticResource Label}" />
                             <ComboBox x:Name="ScrollModeOption" AutomationProperties.Name="长文本滚动方式" AutomationProperties.AutomationId="ScrollMode"
-                                      Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" SelectedValuePath="Tag" SelectionChanged="OptionsChanged" Margin="0,6,0,6">
+                                      Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" SelectedValuePath="Tag" SelectionChanged="OptionsChanged"
+                                      PreviewMouseWheel="ComboBoxPreviewMouseWheel" Margin="0,6,0,6">
                                 <ComboBoxItem Tag="{x:Static settings:CaptionScrollMode.Loop}" Content="单向循环" />
                                 <ComboBoxItem Tag="{x:Static settings:CaptionScrollMode.Bounce}" Content="左右往返" />
                             </ComboBox>
@@ -236,7 +238,7 @@
                             <TextBlock Text="优先播放器" Style="{StaticResource Label}" DockPanel.Dock="Left" />
                             <ComboBox x:Name="PreferredSource" AutomationProperties.Name="优先播放器" AutomationProperties.AutomationId="PreferredSource"
                                       DisplayMemberPath="Name" SelectedValuePath="Id" SelectionChanged="OptionsChanged"
-                                      DropDownClosed="PreferredSourceDropDownClosed" />
+                                      DropDownClosed="PreferredSourceDropDownClosed" PreviewMouseWheel="ComboBoxPreviewMouseWheel" />
                         </DockPanel>
                     </StackPanel>
                 </Border>

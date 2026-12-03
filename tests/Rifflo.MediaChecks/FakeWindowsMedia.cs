@@ -58,7 +58,7 @@ namespace Windows.Media.Control
     internal sealed class CurrentSessionChangedEventArgs;
     internal sealed class PlaybackInfoChangedEventArgs;
     internal sealed class MediaPropertiesChangedEventArgs;
-    internal enum GlobalSystemMediaTransportControlsSessionPlaybackStatus { Playing, Paused, Stopped, Changing, Closed }
+    internal enum GlobalSystemMediaTransportControlsSessionPlaybackStatus { Closed, Opened, Changing, Stopped, Playing, Paused }
     internal sealed record GlobalSystemMediaTransportControlsSessionPlaybackInfo(PlaybackStatus PlaybackStatus);
     internal sealed record GlobalSystemMediaTransportControlsSessionMediaProperties(string Title, string Artist = "",
         string AlbumTitle = "", int TrackNumber = 0);

@@ -24,6 +24,21 @@ internal static class DiagnosticOutputChecks
             var blockedDirectories = DiagnosticOutputs.Create(settings, defaultSettings, Path.GetDirectoryName(settings),
                 Path.Combine(defaultSettings, "trace.jsonl"));
             Require(blockedDirectories is (null, null), "Diagnostics must leave room for settings files and their parent directories.");
+            if (OperatingSystem.IsWindows())
+            {
+                var extendedSnapshot = @"\\?\" + Path.Combine(settings, "diagnostic. ");
+                var extendedTrace = @"\\?\" + Path.Combine(defaultSettings, "trace. ");
+                var extended = DiagnosticOutputs.Create(settings, defaultSettings, extendedSnapshot, extendedTrace);
+                if (extended.Trace is { } trace)
+                    trace.StopAsync(workersStopped: false).GetAwaiter().GetResult();
+                Require(extended is (null, null) && !Directory.Exists(settings) && !Directory.Exists(defaultSettings),
+                    "Extended Windows paths must not turn the settings destinations into directories.");
+
+                var extendedSettings = @"\\?\" + Path.Combine(directory.FullName, "extended", "settings. ");
+                var ordinaryParent = Path.Combine(directory.FullName, "extended");
+                Require(DiagnosticOutputs.Create(extendedSettings, defaultSettings, ordinaryParent, null) is (null, null),
+                    "An ordinary diagnostic path must leave room for the parent of extended settings.");
+            }
             var directoryRoot = Path.GetPathRoot(directory.FullName);
             Require(DiagnosticOutputs.Create(settings, defaultSettings, directoryRoot, directoryRoot) is (null, null),
                 "A filesystem root is not a diagnostic file destination.");
@@ -45,6 +60,14 @@ internal static class DiagnosticOutputChecks
             outputs.Snapshot.Stop();
             using var snapshot = JsonDocument.Parse(File.ReadAllText(shared));
             Require(snapshot.RootElement.GetProperty("revision").GetInt32() == 11, "The snapshot must still write normally.");
+
+            var existingDirectory = directory.CreateSubdirectory("logs");
+            var nestedTracePath = Path.Combine(existingDirectory.FullName, "trace.jsonl");
+            var nested = DiagnosticOutputs.Create(settings, defaultSettings, existingDirectory.FullName, nestedTracePath);
+            if (nested.Trace is { } nestedTrace)
+                nestedTrace.StopAsync(workersStopped: true).GetAwaiter().GetResult();
+            Require(nested is (null, not null) && File.Exists(nestedTracePath),
+                "A directory is not a snapshot destination and must not block a valid trace file inside it.");
         }
         finally { directory.Delete(recursive: true); }
     }
@@ -65,20 +88,23 @@ internal static class DiagnosticOutputChecks
             if (OperatingSystem.IsWindows() && !CreateHardLink(tracePath, settings, 0))
                 throw new Win32Exception(Marshal.GetLastPInvokeError());
 
-            // Emulate a reader checking the preceding destination as the new trace is published.
-            using (OperatingSystem.IsWindows() ? File.Open(tracePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete) : null)
+            // Readers can hold the preceding trace open across startup, including while parsing a large file.
+            using (OperatingSystem.IsWindows() ? File.Open(tracePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite) : null)
             {
                 (snapshot, trace) = DiagnosticOutputs.Create(settings, defaultSettings, snapshotPath, tracePath);
+                Require(snapshot is not null && trace is not null, "Distinct destinations should keep both kinds of diagnostics.");
+                trace!.Write(new { Kind = "AppStarted" });
                 if (OperatingSystem.IsWindows())
-                    await Task.Delay(70);
+                {
+                    await Task.Delay(500);
+                    Require(File.ReadAllText(tracePath) == original, "The preceding trace must remain intact while its reader has it open.");
+                }
             }
-            Require(snapshot is not null && trace is not null, "Distinct destinations should keep both kinds of diagnostics.");
             snapshot!.Write(new { Revision = 12 });
-            trace!.Write(new { Kind = "AppStarted" });
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             await WaitForLiveEvent(tracePath, deadline.Token);
             Require(File.ReadAllText(settings) == original, "Writing live trace events must leave the settings contents untouched.");
-            await trace.StopAsync(workersStopped: true).WaitAsync(deadline.Token);
+            await trace!.StopAsync(workersStopped: true).WaitAsync(deadline.Token);
             var lines = File.ReadAllLines(tracePath);
             Require(lines.Length == 2, "The trace should replace the previous destination and finish with one terminal event.");
             using var stopped = JsonDocument.Parse(lines[1]);
@@ -98,6 +124,18 @@ internal static class DiagnosticOutputChecks
                 await blocked.StopAsync(workersStopped: true).WaitAsync(TimeSpan.FromSeconds(5));
                 Require(File.ReadAllText(settings) == original && File.ReadAllText(blockedPath) == original,
                     "A held destination must survive a failed trace replacement with its settings content intact.");
+
+                var readOnlyPath = Path.Combine(directory.FullName, "read-only.jsonl");
+                File.WriteAllText(readOnlyPath, original);
+                try
+                {
+                    File.SetAttributes(readOnlyPath, FileAttributes.ReadOnly);
+                    var readOnly = DiagnosticOutputs.Create(settings, defaultSettings, null, readOnlyPath).Trace!;
+                    readOnly.Write(new { Kind = "AppStarted" });
+                    await readOnly.StopAsync(workersStopped: true).WaitAsync(TimeSpan.FromSeconds(5));
+                    Require(File.ReadAllText(readOnlyPath) == original, "A read-only destination must survive a failed trace replacement.");
+                }
+                finally { File.SetAttributes(readOnlyPath, FileAttributes.Normal); }
                 Require(directory.GetFiles("*.tmp").Length == 0, "A failed trace replacement should discard its temporary file.");
             }
         }

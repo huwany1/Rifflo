@@ -12,7 +12,7 @@ internal sealed class PlaybackTransition
     internal long Generation { get; private set; }
 
     internal bool CanHold(MediaCandidate candidate) => Current.SessionId == candidate.Id && candidate.Id != 0 &&
-        (Current.IsPlaying || Current.IsTransition) && IsTemporary(candidate.State, candidate.HasTitle);
+        (Current.IsPlaying || Current.IsTransition) && (candidate.MediaOpened || IsTemporary(candidate.State, candidate.HasTitle));
 
     internal bool CanKeepPaused(MediaCandidate candidate, long now) => Current.SessionId == candidate.Id &&
         candidate.State == PlayState.Paused && PauseTailRemaining(now) > TimeSpan.Zero;
@@ -21,13 +21,13 @@ internal sealed class PlaybackTransition
         ? TrackState.PauseTailDuration - Stopwatch.GetElapsedTime(pausedAt, now)
         : TimeSpan.Zero;
 
-    internal TrackState Observe(TrackState next, long observedAt)
+    internal TrackState Observe(TrackState next, long observedAt, bool mediaOpened = false)
     {
         var previous = Current;
         if (next.State != PlayState.Paused || !next.IsSameSession(previous))
             _confirmedPauseAt = null;
 
-        if (next.IsSameSession(previous) && CanHold(new(next.SessionId, next.Source, next.State, next.HasTitle)) &&
+        if (next.IsSameSession(previous) && CanHold(new(next.SessionId, next.Source, next.State, next.HasTitle, mediaOpened)) &&
             (!previous.IsTransition || Remaining(observedAt) > TimeSpan.Zero))
         {
             if (!previous.IsTransition)

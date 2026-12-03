@@ -19,13 +19,17 @@ $script:exe = Join-Path (Resolve-VerificationFilePath $PublishDirectory) 'Rifflo
 $null = Assert-RiffloLaunchShell $script:exe
 $EvidenceDirectory = Resolve-VerificationFilePath $EvidenceDirectory
 New-Item -ItemType Directory -Path $EvidenceDirectory -Force | Out-Null
-Remove-Item -LiteralPath (Join-Path $EvidenceDirectory 'error.json'), (Join-Path $EvidenceDirectory 'environment-limit.json') -ErrorAction SilentlyContinue
+$evidenceFiles = @(
+    'environment.json', 'commands.json', 'assertions.json', 'windows.jsonl', 'release-events.jsonl',
+    'kugou-before.json', 'kugou-restored.json', 'restore-error.json', 'error.json', 'environment-limit.json'
+)
+foreach ($name in $evidenceFiles) { [IO.File]::Delete((Join-Path $EvidenceDirectory $name)) }
 $fixtureProject = Join-Path $repo 'tests\Rifflo.PlaybackFixture\Rifflo.PlaybackFixture.csproj'
 $script:fixture = Join-Path (Split-Path $fixtureProject) 'bin\Release\net10.0-windows10.0.26100.0\Rifflo.PlaybackFixture.exe'
 if ($Mode -eq 'Fixture' -or !(Test-Path -LiteralPath $script:fixture)) {
     $dotnet = Join-Path $repo '.tools\dotnet\dotnet.exe'
     if (!(Test-Path -LiteralPath $dotnet)) { $dotnet = (Get-Command dotnet).Source }
-    & $dotnet build $fixtureProject -c Release --nologo
+    Invoke-VerificationSdk $dotnet build $fixtureProject -c Release --nologo
     if ($LASTEXITCODE -ne 0) { throw 'Building the Windows playback fixture failed.' }
 }
 $script:tempDir = Join-Path ([IO.Path]::GetTempPath()) ('RiffloVerification-' + [Guid]::NewGuid().ToString('N'))
@@ -48,6 +52,7 @@ $environment = @{
 }
 $exitCode = 0
 $original = $null
+$restoreOriginal = $false
 $release = $null
 $watcher = $null
 
@@ -411,9 +416,13 @@ try {
         if ($ExerciseControls) { Invoke-ManualControls $player }
     } else {
         $null = Mark 'play-original' $original.title
-        if ($original.status -eq 'Paused') { $null = Read-Media 'play' }
+        if ($original.status -eq 'Paused') {
+            $restoreOriginal = $true
+            $null = Read-Media 'play'
+        }
         $before = Wait-Release $original.title
         $title = $original.title
+        $restoreOriginal = $true
         foreach ($direction in 'next', 'previous') {
             $start = Mark $direction $title
             $null = Read-Media $direction
@@ -459,7 +468,7 @@ try {
     Write-Warning "$($_.Exception.Message) $($_.ScriptStackTrace)"
     $exitCode = 1
 } finally {
-    if ($original) {
+    if ($restoreOriginal) {
         try {
             $current = Read-Media
             if ($current.title -cne $original.title) {

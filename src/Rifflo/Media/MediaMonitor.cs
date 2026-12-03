@@ -297,13 +297,20 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             if (incoming[source].Count() == 1 && MediaSelection.FindUniqueSource(previousOpen, source) is { } previousId &&
                 removed.TryGetValue(previousId, out var continuing) &&
                 !previousSameSource.Any(entry => entry.State == PlayState.Closed &&
-                    (!TryReadPlayback(entry.Handle, out var state) || state != PlayState.Closed)))
+                    (!TryReadPlayback(entry.Handle, out var sample) || sample.State != PlayState.Closed)))
             {
-                TryReadPlayback(continuing.Handle, out previousPlayback);
-                if (previousPlayback is not (PlayState.Closed or PlayState.None))
+                if (TryReadPlayback(continuing.Handle, out var sample))
                 {
-                    session = continuing;
-                    session.Handle = handle;
+                    previousPlayback = sample.State;
+                    // Opened is continuity evidence only while this same session is holding its previous track.
+                    bool holdingOpened = sample.MediaOpened &&
+                        transition.CanHold(continuing.Candidate with { State = sample.State, MediaOpened = true }) &&
+                        (!transition.Current.IsTransition || transition.Remaining(observedAt) > TimeSpan.Zero);
+                    if (previousPlayback is not (PlayState.Closed or PlayState.None) || holdingOpened)
+                    {
+                        session = continuing;
+                        session.Handle = handle;
+                    }
                 }
             }
             session ??= new Session(handle, ++nextId, source);
@@ -455,9 +462,9 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             browserCurrentPlaybackConflict = false;
         if (projected.HasValue && TryReadPlayback(current, out var playback))
         {
-            if (playback == PlayState.Closed)
+            if (playback.State == PlayState.Closed)
                 currentId = null;
-            browserCurrentPlaybackConflict = isOrdinaryEdge && playback != PlayState.Playing;
+            browserCurrentPlaybackConflict = isOrdinaryEdge && playback.State != PlayState.Playing;
         }
     }
 
@@ -487,15 +494,17 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     }
 
     private bool RefreshPlayback(Session session, long observedAt) =>
-        ApplyPlayback(session, TryReadPlayback(session.Handle, out var state) ? state : null, observedAt);
+        ApplyPlayback(session, TryReadPlayback(session.Handle, out var sample) ? sample : null, observedAt);
 
-    private bool ApplyPlayback(Session session, PlayState? playback, long observedAt)
+    private bool ApplyPlayback(Session session, PlaybackSample? playback, long observedAt)
     {
         bool reopened = false;
-        if (playback is { } state)
+        if (playback is { } sample)
         {
             ResetPlaybackRetry(session);
+            var state = sample.State;
             session.State = state;
+            session.MediaOpened = sample.MediaOpened;
             if (state == PlayState.Closed && !session.NeedsMetadataOnReopen)
             {
                 // A reused registration must not inherit the captions or reads from before it closed.
@@ -518,7 +527,10 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             long failedSince = session.PlaybackFailureSince ??= observedAt;
             var grace = PlaybackReadGrace - Stopwatch.GetElapsedTime(failedSince, observedAt);
             if (grace <= TimeSpan.Zero)
+            {
                 session.State = PlayState.None;
+                session.MediaOpened = false;
+            }
             SchedulePlaybackRetry(session, grace);
         }
 
@@ -787,7 +799,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         }
 
         var previous = transition.Current;
-        next = transition.Observe(next, observedAt);
+        next = transition.Observe(next, observedAt, selected?.MediaOpened == true);
         if (next.IsTransition && !previous.IsTransition)
             ScheduleTransition(transition.Generation);
         else if (previous.IsTransition && !next.IsTransition)
@@ -811,19 +823,20 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             : null;
         if (session is null || !AudioSourceMatcher.IsGenericEdgeSource(session.Source) || unavailable is not null)
         {
-            browserOwnerProbeStatus = unavailable;
             if (browserSession is not null)
             {
                 InvalidateBrowserOwner();
                 browserSession = null;
                 browserHandle = null;
             }
+            browserOwnerProbeStatus = unavailable;
             if (session is { State: PlayState.Playing } && AudioSourceMatcher.IsGenericEdgeSource(session.Source) &&
-                ordinaryEdgeSessionCount == 1 && browserProbeFoundListConflict)
+                ordinaryEdgeSessionCount == 1 && (browserProbeFoundListConflict || browserCurrentPlaybackConflict))
             {
-                // Resolve the observed list conflict even if private ownership no longer applies.
+                // The current projection can reopen while the subscribed list wrapper stays Playing.
+                // Use the bounded public slot even when private ownership no longer applies.
                 ScheduleBrowserCheck();
-                CheckPublicBrowser(session, verifyOwner: false);
+                CheckPublicBrowser(session, verifyOwner: false, recheckCurrent: browserCurrentPlaybackConflict);
             }
             else
             {
@@ -838,7 +851,6 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             InvalidateBrowserOwner();
             browserSession = session;
             browserHandle = session.Handle;
-            browserOwnerProbeStatus = null;
         }
 
         ScheduleBrowserCheck();
@@ -902,7 +914,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         });
     }
 
-    private void CheckPublicBrowser(Session session, bool verifyOwner)
+    private void CheckPublicBrowser(Session session, bool verifyOwner, bool recheckCurrent = false)
     {
         if (browserPublicCheck is { } pending)
         {
@@ -921,7 +933,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         if (evidence is null)
             nextBrowserProbeAt = now + BrowserProbeInterval;
         var check = new BrowserPublicCheck(session, session.Handle, browserPublicGeneration,
-            Stopwatch.GetTimestamp(), verifyOwner, evidence);
+            Stopwatch.GetTimestamp(), verifyOwner, recheckCurrent, evidence);
         browserPublicCheck = check;
         _ = ObservePublicBrowserCheckAsync(check, publicManager, session.Source);
     }
@@ -930,11 +942,11 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     {
         var token = lifetime.Token;
         var handle = check.Handle;
-        var verifyOwner = check.VerifyOwner;
+        bool readPlayback = check.VerifyOwner || check.RecheckCurrent;
         BrowserPublicSnapshot snapshot;
         try
         {
-            snapshot = await Task.Run(() => ReadPublicBrowserSnapshot(publicManager, handle, source, verifyOwner), token)
+            snapshot = await Task.Run(() => ReadPublicBrowserSnapshot(publicManager, handle, source, readPlayback), token)
                 .WaitAsync(token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
@@ -966,13 +978,22 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         if (snapshot.List != BrowserPublicList.Unknown)
             browserProbeFoundListConflict = snapshot.List == BrowserPublicList.Conflicting;
         if (!check.VerifyOwner)
+        {
+            if (check.RecheckCurrent && snapshot.List == BrowserPublicList.Unique &&
+                snapshot.CurrentPlaybackConflict is { } currentConflict)
+            {
+                if (snapshot.Current)
+                    currentId = check.Session.Id;
+                browserCurrentPlaybackConflict = currentConflict;
+            }
             return;
+        }
 
         var session = check.Session;
-        if (snapshot.List == BrowserPublicList.Unique && snapshot.Playback != PlayState.Playing)
+        if (snapshot.List == BrowserPublicList.Unique && snapshot.Playback?.State != PlayState.Playing)
         {
             ApplyPlayback(session, snapshot.Playback, observedAt);
-            if (snapshot.Playback == PlayState.Closed)
+            if (snapshot.Playback?.State == PlayState.Closed)
             {
                 currentId = null;
                 browserCurrentPlaybackConflict = false;
@@ -982,7 +1003,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
             browserCurrentPlaybackConflict = conflict;
 
         bool valid = snapshot.List == BrowserPublicList.Unique && snapshot.Current &&
-            snapshot.Playback == PlayState.Playing && currentId == session.Id && session.State == PlayState.Playing &&
+            snapshot.Playback?.State == PlayState.Playing && currentId == session.Id && session.State == PlayState.Playing &&
             !session.MetadataBlocksBrowserOwnership;
         if (check.Evidence is { } evidence && ReferenceEquals(browserProbeEvidence, evidence))
         {
@@ -1044,16 +1065,16 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     }
 
     private static BrowserPublicSnapshot ReadPublicBrowserSnapshot(SessionManager publicManager, MediaSession handle,
-        string source, bool verifyOwner)
+        string source, bool readPlayback)
     {
         try
         {
             var list = ReadBrowserPublicList(publicManager, handle, source);
-            if (!verifyOwner || list != BrowserPublicList.Unique)
+            if (!readPlayback || list != BrowserPublicList.Unique)
                 return new(list);
 
-            PlayState? playback = TryReadPlayback(handle, out var selectedPlayback) ? selectedPlayback : null;
-            if (playback != PlayState.Playing)
+            PlaybackSample? playback = TryReadPlayback(handle, out var selectedPlayback) ? selectedPlayback : null;
+            if (playback?.State != PlayState.Playing)
                 return new(list, playback);
 
             var current = publicManager.GetCurrentSession();
@@ -1069,7 +1090,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
                 return new(list, playback, sameSource, false);
             if (!TryReadPlayback(current, out var currentPlayback))
                 return new(list, playback);
-            return new(list, playback, currentPlayback == PlayState.Playing, currentPlayback != PlayState.Playing);
+            return new(list, playback, currentPlayback.State == PlayState.Playing, currentPlayback.State != PlayState.Playing);
         }
         catch (Exception error) { return new(BrowserPublicList.Unknown, Error: error); }
     }
@@ -1107,6 +1128,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         browserProbeEvidence = null;
         browserPublicGeneration++;
         RevokeBrowserOwner();
+        browserOwnerProbeStatus = null;
         nextBrowserProbeAt = 0;
     }
 
@@ -1121,8 +1143,8 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     private readonly record struct BrowserProbeResult(EdgeNowPlaying? Playback, string Status);
     private sealed record BrowserProbeEvidence(BrowserProbeResult Result, long StartedAt);
     private sealed record BrowserPublicCheck(Session Session, MediaSession Handle, long Generation, long StartedAt,
-        bool VerifyOwner, BrowserProbeEvidence? Evidence);
-    private readonly record struct BrowserPublicSnapshot(BrowserPublicList List, PlayState? Playback = null, bool Current = false,
+        bool VerifyOwner, bool RecheckCurrent, BrowserProbeEvidence? Evidence);
+    private readonly record struct BrowserPublicSnapshot(BrowserPublicList List, PlaybackSample? Playback = null, bool Current = false,
         bool? CurrentPlaybackConflict = null, Exception? Error = null);
     private enum BrowserPublicList { Unknown, Unique, Conflicting }
 
@@ -1301,25 +1323,29 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
     // A WinRT cancellation can block in the provider.
     private static Task CancelOperation<T>(IAsyncOperation<T> pending) => Task.Run(() => IgnoreWinRtFailure(pending.Cancel));
 
-    private static bool TryReadPlayback(MediaSession session, out PlayState state)
+    private readonly record struct PlaybackSample(PlayState State, bool MediaOpened = false);
+
+    private static bool TryReadPlayback(MediaSession session, out PlaybackSample sample)
     {
         try
         {
-            state = session.GetPlaybackInfo()?.PlaybackStatus switch
+            sample = session.GetPlaybackInfo()?.PlaybackStatus switch
             {
-                PlaybackStatus.Playing => PlayState.Playing,
-                PlaybackStatus.Paused => PlayState.Paused,
-                PlaybackStatus.Stopped => PlayState.Stopped,
-                PlaybackStatus.Changing => PlayState.Changing,
-                PlaybackStatus.Closed => PlayState.Closed,
-                _ => PlayState.None
+                PlaybackStatus.Playing => new(PlayState.Playing),
+                PlaybackStatus.Paused => new(PlayState.Paused),
+                PlaybackStatus.Stopped => new(PlayState.Stopped),
+                PlaybackStatus.Changing => new(PlayState.Changing),
+                PlaybackStatus.Closed => new(PlayState.Closed),
+                // Opened does not mean playing or changing, but it can be part of a short track change.
+                PlaybackStatus.Opened => new(PlayState.None, MediaOpened: true),
+                _ => new(PlayState.None)
             };
             return true;
         }
         catch (Exception error)
         {
             Debug.WriteLine(error);
-            state = PlayState.None;
+            sample = default;
             return false;
         }
     }
@@ -1401,6 +1427,7 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         public Timer? SessionRecoveryTimer { get; set; }
         public int SessionRecoveryDelay { get; set; } = InitialConnectionRetryDelay;
         public PlayState State { get; set; }
+        public bool MediaOpened { get; set; }
         public long? PlaybackFailureSince { get; set; }
         public Timer? PlaybackRetryTimer { get; set; }
         public int PlaybackRetryDelay { get; set; } = InitialPlaybackRetryDelay;
@@ -1422,6 +1449,6 @@ public sealed class MediaMonitor : IDisposable, IAsyncDisposable
         public MetadataGeneration Generation;
         public CaptionTrackIdentity CaptionIdentity;
 
-        public MediaCandidate Candidate => new(Id, Source, State, Title.Length != 0);
+        public MediaCandidate Candidate => new(Id, Source, State, Title.Length != 0, MediaOpened);
     }
 }

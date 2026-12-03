@@ -203,17 +203,7 @@ internal sealed class OverlayWindow : Window
         if (ActualWidth <= 0 || ActualHeight <= 0)
             return;
 
-        var placement = PlacementMath.Resolve(_position, savedArea, primary, ActualWidth, ActualHeight);
-        if (beforeShow && VisualTreeHelper.GetDpi(this).PixelsPerInchX != area.Dpi)
-        {
-            // Place the whole frame on the target monitor so Windows applies its DPI
-            // even when the current physical size would straddle both monitors.
-            DesktopWindow.MoveAndResize(_handle, placement.Position.X, placement.Position.Y,
-                PlacementMath.ToPixels(ActualWidth, area.Dpi), PlacementMath.ToPixels(ActualHeight, area.Dpi));
-            UpdateLayout();
-            placement = PlacementMath.Resolve(_position, savedArea, primary, ActualWidth, ActualHeight);
-        }
-        MoveTo(placement.Position);
+        var placement = ApplyPlacement(_position, savedArea, primary);
         if (placement.Recovered && !beforeShow)
         {
             _position = null;
@@ -228,10 +218,25 @@ internal sealed class OverlayWindow : Window
 
         var area = _drag.DragWorkArea ?? DesktopWindow.FindWorkArea(position);
         LimitLayout(area ?? primary, reserveDefaultMargin: area is null);
-        var placement = PlacementMath.Resolve(position, area, primary, ActualWidth, ActualHeight);
-        _position = placement.Position;
-        MoveTo(_position);
+        _position = ApplyPlacement(position, area, primary).Position;
         PositionDragged?.Invoke(_position);
+    }
+
+    private (OverlayPosition Position, bool Recovered) ApplyPlacement(OverlayPosition? position, WorkArea? savedArea, WorkArea primary)
+    {
+        var placement = PlacementMath.Resolve(position, savedArea, primary, ActualWidth, ActualHeight);
+        var area = savedArea ?? primary;
+        if (VisualTreeHelper.GetDpi(this).PixelsPerInchX != area.Dpi)
+        {
+            // Use the target's physical frame size so the source DPI cannot keep most of the window on its previous display.
+            DesktopWindow.MoveAndResize(_handle, placement.Position.X, placement.Position.Y,
+                PlacementMath.ToPixels(ActualWidth, area.Dpi), PlacementMath.ToPixels(ActualHeight, area.Dpi));
+            UpdateLayout();
+            placement = PlacementMath.Resolve(position, savedArea, primary, ActualWidth, ActualHeight);
+        }
+
+        MoveTo(placement.Position);
+        return placement;
     }
 
     private void LimitLayout(WorkArea area, bool reserveDefaultMargin)

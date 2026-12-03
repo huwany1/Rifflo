@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using Rifflo.Media;
 using Windows.Foundation;
@@ -322,6 +323,108 @@ internal static class SessionRecoveryChecks
         await fixture.WaitFor(state => state is { Source: edge, AudioEligible: false, BrowserOwnerProbeStatus: "MultiplePublicEdgeSessions" });
         Require(fixture.State.AudioCompetition.Equals(AudioCompetition.Empty),
             "Recovery should replace the anonymous competitor with the explicit same-source restriction.");
+    }
+
+    internal static async Task HoldCaptionThroughOpenedSample()
+    {
+        var original = new Session("Original track");
+        await using (var fixture = new Fixture(original))
+        {
+            await fixture.Start();
+            await fixture.WaitFor(state => state.IsPlaying);
+            var sessionId = fixture.State.SessionId;
+            var observed = new ConcurrentQueue<TrackState>();
+            fixture.Monitor.Changed += observed.Enqueue;
+            int samples = 0;
+            original.ReadPlayback = () => new(++samples switch
+            {
+                1 => PlaybackStatus.Stopped,
+                2 => PlaybackStatus.Opened,
+                _ => PlaybackStatus.Playing
+            });
+
+            original.NotifyPlayback();
+            original.NotifyPlayback();
+            original.NotifyPlayback();
+            await fixture.WaitFor(_ => observed.Count >= 3);
+            var shortChange = observed.ToArray();
+            Require(shortChange.Length == 3 && shortChange[0] is { State: PlayState.Stopped, IsTransition: true } &&
+                shortChange[1] is { State: PlayState.None, IsTransition: true } && shortChange[2].IsPlaying &&
+                shortChange.All(state => state.SessionId == sessionId && state.Title == "Original track" && state.AudioEligible) &&
+                shortChange[0].ObservedAt == shortChange[1].ObservedAt,
+                "Stopped then Opened must not clear the caption, displace the session or extend the transition before Playing returns.");
+
+            original.Status = PlaybackStatus.Opened;
+            original.ReadPlayback = null;
+            original.NotifyPlayback();
+            await fixture.WaitFor(state => state is { State: PlayState.None, IsTransition: false, Title: "", AudioEligible: false });
+            var opening = observed.ElementAt(3);
+            Require(opening is { State: PlayState.None, IsTransition: true, Title: "Original track" } &&
+                Stopwatch.GetElapsedTime(opening.ObservedAt, fixture.State.ObservedAt) >= TimeSpan.FromMilliseconds(TrackState.TransitionMilliseconds),
+                "A persistent Opened state clears the caption and audio at the usual deadline.");
+        }
+
+        var idle = new Session("Title before playback") { Status = PlaybackStatus.Opened };
+        await using var idleFixture = new Fixture(idle);
+        var idleUpdates = new ConcurrentQueue<TrackState>();
+        idleFixture.Monitor.Changed += idleUpdates.Enqueue;
+        await idleFixture.Start();
+        await idleFixture.WaitFor(state => state.SessionId != 0);
+        Require(idleFixture.State is { State: PlayState.None, IsTransition: false, Title: "", AudioEligible: false } &&
+            idleUpdates.All(state => !state.IsTransition && !state.HasTitle && !state.AudioEligible),
+            "An idle, newly observed Opened session is not a transition even if metadata supplies a title.");
+        idle.Status = PlaybackStatus.Playing;
+        idle.NotifyPlayback();
+        await idleFixture.WaitFor(state => state.IsPlaying && state.Title == "Title before playback");
+    }
+
+    internal static async Task ReplaceOpenedWrapperDuringTransition()
+    {
+        foreach (bool ambiguous in new[] { false, true })
+        {
+            var original = new Session("Original track");
+            var competitor = new Session("Ambiguous registration") { Status = PlaybackStatus.Paused };
+            var pending = new Operation<Properties>();
+            var replacement = new Session("") { Status = PlaybackStatus.Opened, InitialMetadata = pending };
+            await using var fixture = new Fixture(original, ambiguous ? [competitor] : []);
+            await fixture.Start();
+            await fixture.WaitFor(state => state.IsPlaying && state.Title == "Original track");
+            var originalId = fixture.State.SessionId;
+            var observed = new ConcurrentQueue<TrackState>();
+            fixture.Monitor.Changed += observed.Enqueue;
+
+            int reads = 0;
+            original.ReadPlayback = () =>
+            {
+                if (Interlocked.Increment(ref reads) == 1)
+                {
+                    // Queue the wrapper replacement while the worker is sampling Opened, within the hold.
+                    fixture.SessionManager.Current = replacement;
+                    fixture.SessionManager.GetSessionList = () => [replacement];
+                    fixture.SessionManager.NotifySessions();
+                }
+                return new(PlaybackStatus.Opened);
+            };
+
+            try
+            {
+                original.NotifyPlayback();
+                await pending.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                replacement.Status = PlaybackStatus.Playing;
+                replacement.NotifyPlayback();
+                pending.Complete(new("Replacement track"));
+                await fixture.WaitFor(state => state.IsPlaying && state.Title == "Replacement track");
+
+                var states = observed.ToArray();
+                Require(states[0] is { State: PlayState.None, Title: "Original track", IsTransition: true },
+                    "The sample from the old wrapper starts the usual timed hold.");
+                Require(ambiguous
+                    ? fixture.State.SessionId != originalId && states.Skip(1).All(state => state.Title != "Original track")
+                    : fixture.State.SessionId == originalId && states.All(state => state.HasTitle && state.SessionId == originalId),
+                    "The hold survives a unique wrapper replacement, but a second open same-source registration prevents reusing the previous identity.");
+            }
+            finally { pending.TryComplete(new("Replacement track")); }
+        }
     }
 
     internal static async Task PreservePauseTailAcrossCurrentChanges()

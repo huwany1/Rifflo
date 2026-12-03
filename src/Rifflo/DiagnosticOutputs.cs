@@ -56,7 +56,7 @@ internal static class DiagnosticOutputs
         try
         {
             var fullPath = Path.GetFullPath(path);
-            if (Path.EndsInDirectorySeparator(fullPath) || Path.GetDirectoryName(fullPath) is not { Length: > 0 })
+            if (Path.EndsInDirectorySeparator(fullPath) || Path.GetDirectoryName(fullPath) is not { Length: > 0 } || Directory.Exists(fullPath))
                 return null;
 
             var identity = SettingsInstanceIdentity.ResolveIdentityPath(fullPath);
@@ -73,6 +73,14 @@ internal static class DiagnosticOutputs
         }
     }
 
-    private static bool IsBelow(string path, string ancestor) => path.Length > ancestor.Length &&
-        path[ancestor.Length] == Path.DirectorySeparatorChar && path.StartsWith(ancestor, StringComparison.Ordinal);
+    private static bool IsBelow(string path, string ancestor)
+    {
+        for (var directory = Path.GetDirectoryName(path); directory is not null; directory = Path.GetDirectoryName(directory))
+        {
+            // A leaf name can require an extended Windows path even when its parents do not.
+            if (SettingsStore.InstanceIdentityPath(directory) == ancestor)
+                return true;
+        }
+        return false;
+    }
 }

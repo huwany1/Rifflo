@@ -12,9 +12,11 @@ public partial class App : Application
     private Mutex? _mutex;
     private EventWaitHandle? _showSettings;
     private EventWaitHandle? _instanceBusy;
+    private EventWaitHandle? _settingsHandled;
     private RegisteredWaitHandle? _settingsWait;
     private AppController? _controller;
     private bool _ownsMutex;
+    private bool _deferredSettingsRequest;
 
     protected override void OnStartup(StartupEventArgs args)
     {
@@ -31,10 +33,8 @@ public partial class App : Application
         var defaultSettingsPath = SettingsStore.DefaultPath;
         var (instanceName, trayName) = SettingsInstanceIdentity.Get(settingsPath, defaultSettingsPath);
         _showSettings = new EventWaitHandle(false, EventResetMode.AutoReset, instanceName + ".Settings");
-        // Keep the original event name for handoff from earlier versions.
-        _instanceBusy = new EventWaitHandle(true, EventResetMode.ManualReset, instanceName + ".Exiting");
         _mutex = new Mutex(initiallyOwned: false, instanceName);
-        if (!TryClaimInstance(instanceName, _mutex, _instanceBusy, _showSettings))
+        if (!TryClaimInstance(instanceName, _mutex, _showSettings))
             return;
 
         var store = new SettingsStore(settingsPath);
@@ -51,7 +51,7 @@ public partial class App : Application
         _settingsWait = ThreadPool.RegisterWaitForSingleObject(_showSettings, (_, _) =>
         {
             if (!Dispatcher.HasShutdownStarted)
-                Dispatcher.InvokeAsync(() => _controller?.ShowSettings());
+                Dispatcher.InvokeAsync(OpenRequestedSettings);
         }, null, Timeout.Infinite, executeOnlyOnce: false);
         _controller.Start();
         ClearInstanceBusy();
@@ -59,11 +59,32 @@ public partial class App : Application
 
     internal void SignalInstanceBusy() => _instanceBusy?.Set();
 
-    internal void ClearInstanceBusy() => _instanceBusy?.Reset();
+    internal void ClearInstanceBusy()
+    {
+        _instanceBusy?.Reset();
+        if (_deferredSettingsRequest)
+            OpenRequestedSettings();
+    }
 
-    private bool TryClaimInstance(string name, Mutex owner, EventWaitHandle busy, EventWaitHandle activation)
+    private void OpenRequestedSettings()
+    {
+        if (Dispatcher.HasShutdownStarted || _controller is null)
+            return;
+
+        // An exit confirmation pumps the dispatcher. Wait for its outcome before opening settings.
+        _deferredSettingsRequest = _instanceBusy?.WaitOne(0) == true;
+        if (_deferredSettingsRequest)
+            return;
+
+        _controller.ShowSettings();
+        _settingsHandled?.Set();
+    }
+
+    private bool TryClaimInstance(string name, Mutex owner, EventWaitHandle activation)
     {
         using var handoff = new Mutex(initiallyOwned: false, name + ".Handoff");
+        var busyName = name + ".Exiting"; // Keep the original event name for earlier versions.
+        var acknowledgementName = name + ".SettingsHandled";
         var waitStarted = Stopwatch.GetTimestamp();
         var activated = false;
         while (!activated && Stopwatch.GetElapsedTime(waitStarted) < InstanceBusyWait)
@@ -73,19 +94,14 @@ public partial class App : Application
 
             try
             {
-                // A ready event can outlive a terminated owner while launches already have it open.
-                // A new owner must publish its startup state before another launch can send activation.
-                if (TryAcquireMutex(owner, TimeSpan.Zero))
-                {
-                    _ownsMutex = true;
-                    busy.Set();
+                if (TryBecomeOwner(owner, busyName, acknowledgementName))
                     return true;
-                }
 
-                if (!busy.WaitOne(0))
+                if (!IsInstanceBusy(busyName))
                 {
-                    activation.Set();
-                    activated = true;
+                    activated = TryActivateOrTakeOwnership(owner, busyName, activation, acknowledgementName, waitStarted);
+                    if (_ownsMutex)
+                        return true;
                 }
             }
             finally { handoff.ReleaseMutex(); }
@@ -95,9 +111,70 @@ public partial class App : Application
         }
 
         if (!activated)
-            MessageBox.Show("Rifflo 正在启动或退出。请稍后重新启动。", "Rifflo", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show("Rifflo 正在启动、退出或暂时无法响应。请稍后重新启动。", "Rifflo", MessageBoxButton.OK, MessageBoxImage.Information);
         Shutdown(activated ? 0 : 1);
         return false;
+    }
+
+    private bool TryActivateOrTakeOwnership(Mutex owner, string busyName, EventWaitHandle activation,
+        string acknowledgementName, long waitStarted)
+    {
+        var requestSent = false;
+        while (Stopwatch.GetElapsedTime(waitStarted) < InstanceBusyWait)
+        {
+            // Retain the acknowledgement handle only while polling. A legacy owner may take over
+            // without using the handoff mutex, and the old event must disappear when its owner exits.
+            if (EventWaitHandle.TryOpenExisting(acknowledgementName, out var acknowledgement))
+            {
+                using (acknowledgement)
+                {
+                    if (!requestSent)
+                    {
+                        acknowledgement.Reset();
+                        activation.Set();
+                        requestSent = true;
+                    }
+                    if (acknowledgement.WaitOne(InstanceBusyPollInterval))
+                        return true;
+                }
+            }
+            else if (!IsInstanceBusy(busyName))
+            {
+                if (!TryBecomeOwner(owner, busyName, acknowledgementName))
+                    activation.Set(); // Older instances accept activation without acknowledgement.
+                return true;
+            }
+            else
+            {
+                Thread.Sleep(InstanceBusyPollInterval);
+            }
+
+            if (TryBecomeOwner(owner, busyName, acknowledgementName))
+                return true;
+        }
+        return false;
+    }
+
+    private bool TryBecomeOwner(Mutex owner, string busyName, string acknowledgementName)
+    {
+        if (!TryAcquireMutex(owner, TimeSpan.Zero))
+            return false;
+
+        // A held event can outlive a terminated owner. Publish startup under the handoff mutex.
+        _ownsMutex = true;
+        _instanceBusy = new EventWaitHandle(true, EventResetMode.ManualReset, busyName);
+        _instanceBusy.Set();
+        _settingsHandled = new EventWaitHandle(false, EventResetMode.ManualReset, acknowledgementName);
+        return true;
+    }
+
+    private static bool IsInstanceBusy(string busyName)
+    {
+        if (!EventWaitHandle.TryOpenExisting(busyName, out var busy))
+            return false;
+
+        using (busy)
+            return busy.WaitOne(0);
     }
 
     private static AppSettings? LoadSettings(SettingsStore store)
@@ -130,6 +207,7 @@ public partial class App : Application
         finally
         {
             _controller = null;
+            _settingsHandled?.Dispose();
             if (_ownsMutex)
                 _mutex?.ReleaseMutex();
             _mutex?.Dispose();

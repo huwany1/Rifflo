@@ -357,7 +357,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
     private void TryWakeForBands(Capture capture, long now)
     {
         var threshold = Volatile.Read(ref bandWakeThreshold);
-        if (threshold > 0 && capture.IsApproved && capture.Analyzer.HasDisplaySignal(threshold, now) &&
+        if (threshold > 0 && capture.HasUnconsumedDisplaySignal(threshold, now) &&
             Interlocked.CompareExchange(ref bandWakeThreshold, 0, threshold) == threshold)
             BandsAvailable?.Invoke();
     }
@@ -1129,7 +1129,7 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
                 Volatile.Write(ref sampleGeneration, Interlocked.Increment(ref owner.sampleGeneration));
                 samplesSuspended = true;
                 Envelope.Suspend(now);
-                Analyzer.Reset();
+                Analyzer.Reset(now);
                 resetWindow = Analyzer.WindowSequence;
                 firstPacket = firstFft = firstBands = false;
                 if (forTransition)
@@ -1146,6 +1146,12 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
                 readGeneration = approved && Envelope.ConsumedWindowSequence > resetWindow ? SampleGeneration : 0;
                 return moving;
             }
+        }
+
+        public bool HasUnconsumedDisplaySignal(float threshold, long now)
+        {
+            lock (packetGate)
+                return IsApproved && Analyzer.HasDisplaySignal(threshold, now, Envelope.ConsumedWindowSequence);
         }
 
         public void BandsSubmitted(long readGeneration)

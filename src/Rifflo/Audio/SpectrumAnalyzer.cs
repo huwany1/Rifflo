@@ -23,6 +23,7 @@ internal sealed class SpectrumAnalyzer
     private readonly float[] window = new float[Size];
     private readonly float[] bands = new float[HistorySize * DetailBands];
     private readonly long[] windowTimes = new long[HistorySize];
+    private readonly float[] windowPeaks = new float[HistorySize];
     private readonly int[] edges = BuildEdges();
     private int writeIndex;
     private int untilWindow = Size;
@@ -31,23 +32,23 @@ internal sealed class SpectrumAnalyzer
     private long firstWindowSequence = 1;
     private long lastPacketAt;
     private long lastWindowAt;
+    private long resetAt;
     private long lastSignalAt;
-    private float lastPeak;
     private int peakBand;
 
     public long WindowSequence => Volatile.Read(ref windowSequence);
     public int PeakBand => Volatile.Read(ref peakBand);
 
-    public void Reset()
+    public void Reset(long now)
     {
         Interlocked.Increment(ref version);
         writeIndex = 0;
         untilWindow = Size;
         lastPacketAt = 0;
+        resetAt = now;
         Volatile.Write(ref firstWindowSequence, windowSequence + 1);
-        Volatile.Write(ref lastWindowAt, 0);
+        lastWindowAt = 0;
         Volatile.Write(ref lastSignalAt, 0);
-        Volatile.Write(ref lastPeak, 0);
         Interlocked.Increment(ref version);
     }
 
@@ -66,6 +67,7 @@ internal sealed class SpectrumAnalyzer
         }
 
         lastPacketAt = now;
+        var earliestWindow = Math.Max(lastWindowAt, resetAt);
         int windows = 0;
         for (int frame = Math.Max(0, frames - Size * 2); frame < frames; frame++)
         {
@@ -75,7 +77,12 @@ internal sealed class SpectrumAnalyzer
             if (--untilWindow != 0)
                 continue;
 
-            Analyze(now);
+            // Keep the last window at the callback time and space the earlier windows by
+            // their PCM hop, without moving behind a published window or a reset boundary.
+            int remainingFrames = frames - 1 - frame;
+            var framesToLastWindow = remainingFrames - remainingFrames % HopSize;
+            var windowAt = Math.Max(earliestWindow, now - framesToLastWindow * Stopwatch.Frequency / SampleRate);
+            Analyze(windowAt);
             untilWindow = HopSize;
             windows++;
         }
@@ -118,9 +125,9 @@ internal sealed class SpectrumAnalyzer
         }
 
         windowTimes[slot] = now;
-        Volatile.Write(ref lastPeak, strongest);
+        windowPeaks[slot] = strongest;
         Volatile.Write(ref peakBand, strongestBand);
-        Volatile.Write(ref lastWindowAt, now);
+        lastWindowAt = now;
         Volatile.Write(ref windowSequence, sequence);
         if (strongest >= SignalFloor)
             Volatile.Write(ref lastSignalAt, now);
@@ -139,10 +146,21 @@ internal sealed class SpectrumAnalyzer
         return last != 0 && Stopwatch.GetElapsedTime(last, now) < VisibleTail;
     }
 
-    public bool HasDisplaySignal(float threshold, long now)
+    // The capture holds its packet lock during this check and while changing the envelope cursor.
+    public bool HasDisplaySignal(float threshold, long now, long consumedSequence)
     {
-        var last = Volatile.Read(ref lastWindowAt);
-        return last != 0 && Stopwatch.GetElapsedTime(last, now) <= PacketGap && Volatile.Read(ref lastPeak) >= threshold;
+        var first = Math.Max(consumedSequence + 1, Math.Max(firstWindowSequence, windowSequence - HistorySize + 1));
+        for (long sequence = windowSequence; sequence >= first; sequence--)
+        {
+            int slot = (int)(sequence % HistorySize);
+            var at = windowTimes[slot];
+            if (Stopwatch.GetElapsedTime(at, now) > PacketGap)
+                break;
+            if (at <= now && windowPeaks[slot] >= threshold)
+                return true;
+        }
+
+        return false;
     }
 
     public bool TryRead(Span<float> destination, long now)

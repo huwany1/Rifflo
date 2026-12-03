@@ -441,7 +441,7 @@ try {
         if (Test-Path -LiteralPath $manifestPath) { throw 'Choose a new evidence directory for each run.' }
         $sdk = Join-Path $repo '.tools\dotnet\dotnet.exe'
         if (!(Test-Path -LiteralPath $sdk)) { $sdk = (Get-Command dotnet).Source }
-        & $sdk build (Join-Path $repo 'tests\Rifflo.PlaybackFixture\Rifflo.PlaybackFixture.csproj') -c Release --nologo
+        Invoke-VerificationSdk $sdk build (Join-Path $repo 'tests\Rifflo.PlaybackFixture\Rifflo.PlaybackFixture.csproj') -c Release --nologo
         if ($LASTEXITCODE -ne 0) { throw 'Playback probe build failed.' }
         $kg = Get-KuGouMain
         if (!$kg -or !$kg.Path) { throw 'Start the real KuGou application in the current session before the test.' }

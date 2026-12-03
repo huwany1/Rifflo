@@ -193,12 +193,20 @@ internal static class EdgeProbeChecks
         var reconnected = new Operation<Properties>();
         var notified = new Operation<Properties>();
         var renewedDuringRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nextProbeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseNextProbe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         string nativeTitle = EdgeTitle;
         WindowsNowPlayingEdge.ReadProvider = (_, _) =>
         {
             if (stable.Started.Task.IsCompleted)
                 renewedDuringRead.TrySetResult();
-            return (new(Volatile.Read(ref nativeTitle), "", 101, 101, 1, @"C:\Edge\msedge.exe"), "NowPlayingOwnerVerified");
+            var title = Volatile.Read(ref nativeTitle);
+            if (title == nextTitle)
+            {
+                nextProbeStarted.TrySetResult();
+                releaseNextProbe.Task.GetAwaiter().GetResult();
+            }
+            return (new(title, "", 101, 101, 1, @"C:\Edge\msedge.exe"), "NowPlayingOwnerVerified");
         };
 
         try
@@ -225,11 +233,20 @@ internal static class EdgeProbeChecks
             Require(owner.IsCurrent && ReferenceEquals(owner, fixture.State.BrowserOwner),
                 "Unchanged properties and fresh native evidence must keep the same owner.");
 
+            fixture.Monitor.Changed += state =>
+            {
+                if (state.Title == nextTitle)
+                    Volatile.Write(ref nativeTitle, nextTitle);
+            };
             changed.Complete(new(nextTitle));
             await fixture.WaitFor(state => state is { Title: nextTitle, BrowserOwner: null });
             Require(!owner.IsCurrent, "A newly read title must immediately revoke the old owner.");
-            Volatile.Write(ref nativeTitle, nextTitle);
-            await fixture.WaitFor(state => state.BrowserOwner is { IsCurrent: true });
+            await nextProbeStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Require(fixture.State.BrowserOwnerProbeStatus != "NowPlayingOwnerVerified",
+                "Diagnostics must not reuse the previous track's verified status while the new owner is unknown.");
+            await fixture.WaitFor(state => state is { BrowserOwner: null, BrowserOwnerProbeStatus: "NowPlayingProbePending" });
+            releaseNextProbe.TrySetResult();
+            await fixture.WaitFor(state => state is { BrowserOwner: { IsCurrent: true }, BrowserOwnerProbeStatus: "NowPlayingOwnerVerified" });
 
             edge.SetMetadata(reconnected);
             Volatile.Write(ref registrationAvailable, 1);
@@ -241,10 +258,15 @@ internal static class EdgeProbeChecks
             edge.ChangeMetadata(notified);
             await notified.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
             Require(!owner.IsCurrent, "A provider notification must revoke ownership before its properties read finishes.");
+            await fixture.WaitFor(state => state is { BrowserOwner: null, BrowserOwnerProbeStatus: "PublicEdgeMetadataNotCurrent" });
             notified.Complete(new(nextTitle));
             await fixture.WaitFor(state => state.BrowserOwner is { IsCurrent: true });
         }
-        finally { WindowsNowPlayingEdge.ReadProvider = null; }
+        finally
+        {
+            releaseNextProbe.TrySetResult();
+            WindowsNowPlayingEdge.ReadProvider = null;
+        }
     }
 
     public static async Task ReconnectAfterPublicManagerReadFails(bool readSessions)
@@ -327,6 +349,92 @@ internal static class EdgeProbeChecks
         await fixture.WaitFor(state => state is { BrowserOwner: null, BrowserOwnerProbeStatus: "PublicEdgeSelectionChanged" });
         Require(fixture.State.AudioEligible, "An unreadable projection without a known contradiction may still use single-tree fallback.");
         Require(owners.All(id => id is 101 or 303), "A playing current session with the same unique source supports the usual attribution.");
+    }
+
+    public static async Task RecoverProjectedCurrentOnPlaybackNotification()
+    {
+        using var provider = new Provider();
+        var edge = new Session(EdgeTitle, EdgeSource);
+        await using var fixture = new Fixture(edge);
+        await fixture.Start();
+        var initial = await provider.NextCall();
+        initial.Complete(101);
+        await fixture.WaitFor(state => state.BrowserOwner is { ProcessId: 101, IsCurrent: true });
+        var formerOwner = fixture.State.BrowserOwner!;
+
+        var projected = new Session(EdgeTitle, EdgeSource) { Status = PlaybackStatus.Closed };
+        fixture.SessionManager.ChangeCurrent(projected);
+        await fixture.WaitFor(state => state is { AudioEligible: false, BrowserOwner: null, BrowserOwnerProbeStatus: "PublicEdgeSessionNotCurrent" });
+        Require(!formerOwner.IsCurrent, "A closed current wrapper must invalidate the previous ownership.");
+
+        var updates = new ConcurrentQueue<TrackState>();
+        fixture.Monitor.Changed += updates.Enqueue;
+        string updatedTitle = EdgeTitle + " updated";
+        edge.NotifyPlayback();
+        edge.ChangeMetadata(Operation<Properties>.Ready(new(updatedTitle)));
+        await fixture.WaitFor(state => state.Title == updatedTitle);
+        Require(!fixture.State.AudioEligible && fixture.State.BrowserOwner is null &&
+            updates.All(state => !state.AudioEligible && state.BrowserOwner is null),
+            "Playback notifications and fresh captions must not restore audio while the projected current wrapper is still closed.");
+
+        projected.Status = PlaybackStatus.Playing;
+        edge.NotifyPlayback();
+        await fixture.WaitFor(state => state is { IsPlaying: true, AudioEligible: true } && state.Title == updatedTitle);
+        var recovered = await provider.NextCall();
+        recovered.Complete(202, updatedTitle);
+        await fixture.WaitFor(state => state is { AudioEligible: true, BrowserOwner: { ProcessId: 202, IsCurrent: true } });
+    }
+
+    public static async Task SwitchWhileProjectedCurrentReadIsBlocked()
+    {
+        var edge = new Session(EdgeTitle, EdgeSource);
+        var other = new Session("Other track", "Other.Player");
+        var projected = new Session(EdgeTitle, EdgeSource);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var returned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int reads = 0;
+        projected.ReadPlayback = () =>
+        {
+            if (Interlocked.Increment(ref reads) == 1)
+                return new(PlaybackStatus.Closed);
+
+            entered.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+            returned.TrySetResult();
+            return new(PlaybackStatus.Playing);
+        };
+
+        await using var fixture = new Fixture(edge, other);
+        await fixture.Start();
+        await fixture.WaitFor(state => state is { Source: EdgeSource, IsPlaying: true, AudioEligible: true });
+
+        try
+        {
+            fixture.SessionManager.ChangeCurrent(projected);
+            await fixture.WaitFor(state => state is { Source: EdgeSource, AudioEligible: false });
+            edge.NotifyPlayback();
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            fixture.Monitor.PreferredSource = "Other.Player";
+            await fixture.WaitFor(state => state is { Source: "Other.Player", IsPlaying: true, AudioEligible: true });
+            Require(!returned.Task.IsCompleted, "Selecting another playing source must not wait for a blocked Edge current projection.");
+
+            fixture.Monitor.PreferredSource = "";
+            other.ChangeMetadata(Operation<Properties>.Ready(new("Updated other track")));
+            await fixture.WaitFor(state => state.Title == "Updated other track");
+            var staleSelection = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            fixture.Monitor.Changed += state =>
+            {
+                if (state.Source == EdgeSource)
+                    staleSelection.TrySetResult();
+            };
+            release.TrySetResult();
+            await returned.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await Task.Delay(150);
+            Require(!staleSelection.Task.IsCompleted && fixture.State.Source == "Other.Player",
+                "A late successful Edge projection must not displace the newer selection.");
+        }
+        finally { release.TrySetResult(); }
     }
 
     public static async Task RecoverPlaybackReadWithoutNotification()

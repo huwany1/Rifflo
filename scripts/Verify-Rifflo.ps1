@@ -647,6 +647,7 @@ function Test-SessionEndWhilePlaying([string]$EventTracePath) {
 function Invoke-DesktopVerification {
     Invoke-RiffloStartupCancellationVerification
     Invoke-RiffloInterruptedHandoffVerification
+    Invoke-RiffloActivationAcknowledgementVerification
     $name = Get-IsolatedInstanceName
     $sessionEndTrace = Join-Path $script:tempDir 'session-end-events.jsonl'
     $script:rifflo = Start-RiffloAfterInstanceHandoff $name $sessionEndTrace
@@ -697,7 +698,7 @@ try {
     $script:fixture = Join-Path (Split-Path $fixtureProject) 'bin\Release\net10.0-windows10.0.26100.0\Rifflo.PlaybackFixture.exe'
     $localDotnet = Join-Path $repo '.tools\dotnet\dotnet.exe'
     if (!(Test-Path -LiteralPath $localDotnet)) { $localDotnet = (Get-Command dotnet).Source }
-    & $localDotnet build $fixtureProject -c Release --nologo
+    Invoke-VerificationSdk $localDotnet build $fixtureProject -c Release --nologo
     if ($LASTEXITCODE -ne 0) { throw 'Building the Windows playback fixture failed.' }
     Invoke-PlaybackFixtureExecutable --generate $script:tempDir
     if ($LASTEXITCODE -ne 0) { throw 'Generating the verification waveforms failed.' }

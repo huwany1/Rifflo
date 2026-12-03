@@ -24,6 +24,8 @@ var tests = new (string Name, Action Check)[]
     ("PCM, Hann FFT and low/high logarithmic band separation", CheckBands),
     ("Silence, packet gap decay, and bounded steady capture allocations", CheckSilence),
     ("Timed live spectrum has equal attack and decay at 30/60 FPS and after a UI stall", CheckLiveFrameRate),
+    ("Coalesced PCM packets preserve a short audible spectrum", AudioMonitorChecks.CoalescedPacketTiming),
+    ("Coalesced PCM wakes an idle spectrum on an earlier audible window", () => AudioMonitorChecks.CoalescedPacketWakesSpectrum().GetAwaiter().GetResult()),
     ("A sensitivity change preserves elapsed spectrum changes across skipped frames", AudioMonitorChecks.SensitivityAfterSkippedFrames),
     ("Silent and very quiet packets establish live health, with same-source reuse", () => AudioMonitorChecks.PacketHealth().GetAwaiter().GetResult()),
     ("First and sustained packet loss fall back and recover on silent packets", () => AudioMonitorChecks.NoPacketsAndRecovery().GetAwaiter().GetResult()),

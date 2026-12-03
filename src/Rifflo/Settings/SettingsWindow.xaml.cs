@@ -19,6 +19,8 @@ internal partial class SettingsWindow : Window
     private const int ExitSizeMove = 0x0232;
     private const int SetWorkArea = 0x002F;
     private const double MinimumPinnedLayoutHeight = 220;
+    // The save status and reset button need room to sit beside each other, including footer padding.
+    private const double MinimumPinnedFooterWidth = 210;
 
     private readonly double _minimumWidth;
     private readonly double _minimumHeight;
@@ -218,28 +220,51 @@ internal partial class SettingsWindow : Window
 
     private void SettingsLayoutSizeChanged(object sender, SizeChangedEventArgs args)
     {
-        var useScrollableHeaderAndFooter = args.NewSize.Height < MinimumPinnedLayoutHeight;
-        if (useScrollableHeaderAndFooter == (SettingsHeader.Parent == SettingsContents))
+        var scrollHeader = args.NewSize.Height < MinimumPinnedLayoutHeight;
+        if (scrollHeader != (SettingsHeader.Parent == SettingsContents))
+        {
+            if (scrollHeader)
+            {
+                SettingsLayout.Children.Remove(SettingsHeader);
+                SettingsContents.Children.Insert(0, SettingsHeader);
+            }
+            else
+            {
+                SettingsContents.Children.Remove(SettingsHeader);
+                SettingsLayout.Children.Insert(0, SettingsHeader);
+            }
+        }
+
+        var scrollFooter = scrollHeader || args.NewSize.Width < MinimumPinnedFooterWidth;
+        if (scrollFooter == (SettingsFooter.Parent == SettingsContents))
             return;
 
         var resetWasFocused = ResetDefaults.IsKeyboardFocused;
-        if (useScrollableHeaderAndFooter)
+        if (scrollFooter)
         {
-            SettingsLayout.Children.Remove(SettingsHeader);
             SettingsLayout.Children.Remove(SettingsFooter);
-            SettingsContents.Children.Insert(0, SettingsHeader);
             SettingsContents.Children.Add(SettingsFooter);
         }
         else
         {
-            SettingsContents.Children.Remove(SettingsHeader);
             SettingsContents.Children.Remove(SettingsFooter);
-            SettingsLayout.Children.Insert(0, SettingsHeader);
-            SettingsLayout.Children.Insert(1, SettingsFooter);
+            SettingsLayout.Children.Insert(SettingsLayout.Children.IndexOf(SettingsOptions), SettingsFooter);
         }
 
         if (resetWasFocused)
             ResetDefaults.Focus();
+    }
+
+    private void ComboBoxPreviewMouseWheel(object sender, MouseWheelEventArgs args)
+    {
+        if (sender is not ComboBox { IsDropDownOpen: false, IsKeyboardFocusWithin: true })
+            return;
+
+        args.Handled = true;
+        SettingsOptions.RaiseEvent(new MouseWheelEventArgs(args.MouseDevice, args.Timestamp, args.Delta)
+        {
+            RoutedEvent = MouseWheelEvent
+        });
     }
 
     private void PopulateSources()

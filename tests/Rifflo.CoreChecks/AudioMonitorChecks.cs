@@ -11,6 +11,89 @@ internal static class AudioMonitorChecks
     private static readonly ProcessIdentity First = new(101, 0, 12, @"C:\players\first.exe", "", "", []);
     private static readonly ProcessIdentity Other = new(202, 0, 18, @"C:\players\other.exe", "", "", []);
 
+    public static void CoalescedPacketTiming()
+    {
+        const int hopFrames = SpectrumAnalyzer.Size / 2;
+        const int shortFrames = hopFrames / 4;
+        const int bytesPerFrame = sizeof(short) * 2;
+        var coalesced = new SpectrumAnalyzer();
+        var split = new SpectrumAnalyzer();
+        var coalescedEnvelope = new SpectrumEnvelope(coalesced);
+        var splitEnvelope = new SpectrumEnvelope(split);
+        var coalescedBands = new float[AudioMonitor.BandCount];
+        var splitBands = new float[AudioMonitor.BandCount];
+        var quiet = new byte[SpectrumAnalyzer.Size * bytesPerFrame];
+        long start = Stopwatch.Frequency;
+        coalesced.Push(quiet, true, false, start);
+        split.Push(quiet, true, false, start);
+        coalescedEnvelope.Read(coalescedBands, 1, start, true);
+        splitEnvelope.Read(splitBands, 1, start, true);
+
+        var burst = BurstWithTrailingSilence();
+        for (int end = shortFrames; end <= 3 * hopFrames; end += shortFrames)
+        {
+            long at = TimeAt(end);
+            split.Push(burst.AsSpan((end - shortFrames) * bytesPerFrame, shortFrames * bytesPerFrame), false, false, at);
+            splitEnvelope.Read(splitBands, 1, at, true);
+        }
+
+        var endAt = TimeAt(3 * hopFrames);
+        Check(coalesced.Push(burst, false, false, endAt) == 3, "The combined callback supplies three FFT windows.");
+        coalescedEnvelope.Read(coalescedBands, 1, endAt, true);
+        Check(splitBands.Max() > 0.5f && coalescedBands.Zip(splitBands, (left, right) => Math.Abs(left - right)).Max() < 0.00001f,
+            "A brief tone has the same visible height when its sound and trailing silence arrive in a single callback.");
+
+        var detail = new float[SpectrumAnalyzer.DetailBands];
+        long sequence = coalesced.WindowSequence;
+        coalesced.Push(burst, false, true, endAt + 1);
+        Check(coalesced.TryReadNext(detail, ref sequence, endAt + 1, out var windowAt) && windowAt >= endAt,
+            "Closely spaced callbacks cannot move the FFT window clock backwards.");
+
+        long resetAt = endAt + Stopwatch.Frequency / 10;
+        sequence = coalesced.WindowSequence;
+        coalesced.Reset(resetAt);
+        coalesced.Push(burst, false, false, resetAt + 1);
+        Check(coalesced.TryReadNext(detail, ref sequence, resetAt + 1, out windowAt) && windowAt >= resetAt,
+            "A newly admitted packet does not place a window before the sample reset boundary.");
+
+        long TimeAt(int frames) => start + frames * Stopwatch.Frequency / SpectrumAnalyzer.SampleRate;
+    }
+
+    public static async Task CoalescedPacketWakesSpectrum()
+    {
+        var fixture = new Fixture();
+        await using var monitor = fixture.CreateMonitor();
+        var track = new TrackState("First", "Track", "", PlayState.Playing) { SessionId = 1 };
+        var recorder = await Play(fixture, monitor, track, new byte[SpectrumAnalyzer.Size * sizeof(short) * 2]);
+        var bands = new float[AudioMonitor.BandCount];
+        Check(!monitor.ReadBands(bands, 1, Stopwatch.GetTimestamp()), "The live spectrum begins in silence.");
+
+        var woke = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int wakeCount = 0;
+        monitor.BandsAvailable += () =>
+        {
+            Interlocked.Increment(ref wakeCount);
+            woke.TrySetResult();
+        };
+        monitor.WaitForBands(1);
+
+        // Allow space on the monotonic timeline for the packet's overlapped windows.
+        await Task.Delay(100);
+        recorder.Emit(BurstWithTrailingSilence());
+        await woke.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Check(monitor.ReadBands(bands, 1, Stopwatch.GetTimestamp()) && bands.Max() > 0.2f,
+            "A quiet final window still lets the audible part wake and drive the spectrum.");
+        monitor.WaitForBands(1);
+        Check(Volatile.Read(ref wakeCount) == 1, "A consumed window does not wake the spectrum again.");
+    }
+
+    private static byte[] BurstWithTrailingSilence()
+    {
+        var burst = new byte[3 * (SpectrumAnalyzer.Size / 2) * sizeof(short) * 2];
+        Tone(115, SpectrumAnalyzer.Size / 4).CopyTo(burst, 0);
+        return burst;
+    }
+
     public static void SensitivityAfterSkippedFrames()
     {
         var analyzer = new SpectrumAnalyzer();
