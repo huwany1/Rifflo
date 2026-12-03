@@ -27,12 +27,14 @@ public sealed class SettingsStore(string path)
 
     internal static string DirectoryAccessPath(string directory)
     {
-        if (!OperatingSystem.IsWindows() || directory.StartsWith(@"\\?\", StringComparison.Ordinal))
+        if (!OperatingSystem.IsWindows() || directory.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+            directory.StartsWith(@"\??\", StringComparison.Ordinal))
             return directory;
 
-        // A directory opened in isolation must keep suffixes that were interior to the normalized settings path.
+        // Opening only the directory must preserve names that were interior to the normalized settings path.
         var devicePath = directory.StartsWith(@"\\.\", StringComparison.Ordinal);
-        if (directory[^1] is not (' ' or '.') && (devicePath || directory.Length < MaxLegacyWindowsPath))
+        if (directory[^1] is not (' ' or '.') &&
+            (devicePath || (directory.Length < MaxLegacyWindowsPath && !IsDosDeviceName(Path.GetFileName(directory)))))
             return directory;
 
         if (devicePath)
@@ -62,16 +64,17 @@ public sealed class SettingsStore(string path)
     }
 
     private static bool IsOrdinaryPathSegment(string segment)
-    {
-        if (segment.Length == 0 || segment[^1] is '.' or ' ' || segment.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-            return false;
+        => segment.Length > 0 && segment[^1] is not ('.' or ' ') &&
+           segment.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 && !IsDosDeviceName(segment);
 
+    private static bool IsDosDeviceName(string segment)
+    {
         var name = segment.Split('.', 2)[0].TrimEnd(' ').ToUpperInvariant();
         if (name.Length == 4 && (name.StartsWith("COM", StringComparison.Ordinal) || name.StartsWith("LPT", StringComparison.Ordinal)) &&
             name[3] is >= '0' and <= '9' or '¹' or '²' or '³')
-            return false;
+            return true;
 
-        return name is not ("CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$" or "CLOCK$");
+        return name is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$" or "CLOCK$";
     }
 
     public AppSettings Load()

@@ -11,6 +11,42 @@ internal static class AudioMonitorChecks
     private static readonly ProcessIdentity First = new(101, 0, 12, @"C:\players\first.exe", "", "", []);
     private static readonly ProcessIdentity Other = new(202, 0, 18, @"C:\players\other.exe", "", "", []);
 
+    public static void SensitivityAfterSkippedFrames()
+    {
+        var analyzer = new SpectrumAnalyzer();
+        var regular = new SpectrumEnvelope(analyzer);
+        var stalled = new SpectrumEnvelope(analyzer);
+        var regularBands = new float[AudioMonitor.BandCount];
+        var stalledBands = new float[AudioMonitor.BandCount];
+        var start = Stopwatch.Frequency;
+        analyzer.Push(Tone(115, SpectrumAnalyzer.Size), false, false, start);
+        regular.Read(regularBands, 1, start, true);
+        stalled.Read(stalledBands, 1, start, true);
+
+        var highTone = Tone(4500, SpectrumAnalyzer.Size);
+        for (int index = 1; index <= 6; index++)
+        {
+            long at = start + Stopwatch.Frequency * index / 20;
+            analyzer.Push(highTone, false, index == 1, at);
+            regular.Read(regularBands, 1, at, true);
+        }
+
+        long sensitivityChangedAt = start + Stopwatch.Frequency / 3;
+        regular.Read(regularBands, 0.2, sensitivityChangedAt, true);
+        stalled.Read(stalledBands, 0.2, sensitivityChangedAt, true);
+        Check(regularBands.Zip(stalledBands, (left, right) => Math.Abs(left - right)).Max() < 0.00001f &&
+            stalledBands.Skip(AudioMonitor.BandCount / 2).Max() > stalledBands.Take(AudioMonitor.BandCount / 2).Max(),
+            "A gain change after skipped draws must preserve the timed attack and decay of queued audio.");
+
+        var previousPeak = stalledBands.Max();
+        long after = sensitivityChangedAt + Stopwatch.Frequency / 10;
+        regular.Read(regularBands, 0.2, after, true);
+        stalled.Read(stalledBands, 0.2, after, true);
+        Check(regularBands.Zip(stalledBands, (left, right) => Math.Abs(left - right)).Max() < 0.00001f &&
+            stalledBands.Max() < previousPeak,
+            "The lower gain takes effect from the time it changed at either drawing cadence.");
+    }
+
     public static async Task PacketHealth()
     {
         var fixture = new Fixture();
@@ -750,6 +786,55 @@ internal static class AudioMonitorChecks
         fixture.LastRecorder.CaptureCallback()!(Tone(4500, SpectrumAnalyzer.Size), false, false, 0);
         await WaitFor(() => monitor.CaptureStatus.State == AudioCaptureState.Live);
         Check(monitor.FftCount == windows + 2, "If every timestamp is unusable, reopening discards the old native queue and restores live audio.");
+    }
+
+    public static async Task ReplacedSessionClearsBufferedAudio()
+    {
+        var selected = First with { AppId = "First" };
+        var processes = new Dictionary<uint, ProcessIdentity> { [selected.Id] = selected, [Other.Id] = Other };
+        ActiveAudioSession original = new(selected.Id, false, "output", SessionId: "original-session");
+        ActiveAudioSession continuing = new(selected.Id, false, "output", SessionId: "continuing-session");
+        ActiveAudioSession replacement = new(selected.Id, false, "output", SessionId: "replacement-session");
+        var initial = AudioSourceMatcher.Match("First", processes, [original, continuing]);
+        var fixture = new Fixture { Match = _ => initial };
+        await using var monitor = fixture.CreateMonitor(timing: Timing with { PacketGrace = 2500 });
+        var playing = new TrackState("First", "Playing track", "", PlayState.Playing) { SessionId = 1 };
+        var recorder = await Play(fixture, monitor, playing, Tone(115, SpectrumAnalyzer.Size + 1000));
+        var originalGeneration = monitor.ReadDiagnostics()!.SampleGeneration;
+        var packets = monitor.PacketCount;
+        var windows = monitor.FftCount;
+        var oldPacketAt = Stopwatch.GetTimestamp();
+
+        var reordered = AudioSourceMatcher.Match("First", processes,
+            [continuing, new(Other.Id, false, "output", SessionId: "unrelated-session"), original]);
+        await ObserveInspection(reordered, "reordered");
+        Check(monitor.ReadDiagnostics()?.SampleGeneration == originalGeneration && fixture.Created == 1,
+            "Reordering active sessions or finding an unrelated session must preserve the current samples.");
+
+        // Polling sees both sides of the replacement as active. No callback reported inactivity.
+        await ObserveInspection(AudioSourceMatcher.Match("First", processes, [continuing, replacement]), "replaced");
+        var levels = new float[AudioMonitor.BandCount];
+        monitor.ReadBands(levels, 1, Stopwatch.GetTimestamp(), out long staleGeneration);
+        Check(staleGeneration == 0 && levels.All(level => level == 0) && !monitor.Capturing &&
+            monitor.ReadDiagnostics()?.SampleGeneration != originalGeneration && fixture.Created == 1,
+            "A replaced session must clear unread FFT frames while retaining the recorder.");
+
+        recorder.CaptureCallback()!(Tone(115, SpectrumAnalyzer.Size), false, false, oldPacketAt);
+        Check(monitor.PacketCount == packets && monitor.FftCount == windows,
+            "Packets captured before the replacement was verified must be ignored.");
+        recorder.Emit(Tone(4500, SpectrumAnalyzer.Size - 1));
+        Check(monitor.FftCount == windows, "Fresh samples cannot use any of the previous partial FFT window.");
+        recorder.Emit(Tone(4500, 1));
+        monitor.ReadBands(levels, 1, Stopwatch.GetTimestamp() + Stopwatch.Frequency / 10, out long generation);
+        Check(monitor.FftCount == windows + 1 && generation != 0 && fixture.Created == 1 &&
+            levels.Skip(AudioMonitor.BandCount / 2).Max() > levels.Take(AudioMonitor.BandCount / 2).Max(),
+            "A complete fresh window restores the spectrum after a session replacement on the same output.");
+
+        async Task ObserveInspection(AudioMatch match, string observedAs)
+        {
+            fixture.Match = _ => match with { RegistrationTarget = observedAs };
+            await WaitFor(() => monitor.ReadDiagnostics() is { Approved: true, RegistrationTarget: var marker } && marker == observedAs);
+        }
     }
 
     private static async Task CoalescedRevocationClearsBufferedAudio(string? sessionId)

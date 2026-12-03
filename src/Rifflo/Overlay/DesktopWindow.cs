@@ -5,6 +5,7 @@ namespace Rifflo.Overlay;
 
 internal static class DesktopWindow
 {
+    internal const int ShowWindow = 0x0018;
     internal const int MouseActivate = 0x0021;
     internal const int HitTest = 0x0084;
     internal const int SettingChange = 0x001A;

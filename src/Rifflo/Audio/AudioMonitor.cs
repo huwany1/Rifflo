@@ -1090,6 +1090,14 @@ public sealed partial class AudioMonitor : IDisposable, IAsyncDisposable
             {
                 if (Volatile.Read(ref stopped) != 0 || browserOwner?.IsCurrent == false)
                     return false;
+
+                // An inspection can see a replacement without receiving the old session's
+                // inactive callback. Make the fresh snapshot the packet boundary in that case.
+                if (matchedSessions.Any(previous => !sessions.Any(active =>
+                    active.ProcessId == previous.ProcessId && active.EndpointId == previous.EndpointId &&
+                    active.SessionId == previous.SessionId)))
+                    SuspendSamples(Stopwatch.GetTimestamp());
+
                 if (playingAt != 0 || samplesSuspended)
                 {
                     // Confirm that the recorder has caught up after releasing the previous samples.

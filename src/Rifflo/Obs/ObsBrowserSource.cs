@@ -293,11 +293,26 @@ internal sealed class ObsBrowserSource : IDisposable
     private static async Task<bool> ExpectMessageAsync(WebSocket socket, byte[] buffer, byte[] expected,
         CancellationToken cancellation, Task<ValueWebSocketReceiveResult>? pendingMessage = null)
     {
-        var result = pendingMessage is null ? await socket.ReceiveAsync(buffer.AsMemory(), cancellation) : await pendingMessage;
-        if (result.MessageType == WebSocketMessageType.Close)
-            await ReplyToCloseAsync(socket, cancellation);
-        return result.MessageType == WebSocketMessageType.Text
-            && result.EndOfMessage && buffer.AsSpan(0, result.Count).SequenceEqual(expected);
+        var count = 0;
+        while (true)
+        {
+            var result = pendingMessage is null
+                ? await socket.ReceiveAsync(buffer.AsMemory(count), cancellation) : await pendingMessage;
+            pendingMessage = null;
+            if (result.MessageType == WebSocketMessageType.Close)
+            {
+                await ReplyToCloseAsync(socket, cancellation);
+                return false;
+            }
+
+            if (result.MessageType != WebSocketMessageType.Text || count + result.Count > expected.Length
+                || !buffer.AsSpan(count, result.Count).SequenceEqual(expected.AsSpan(count, result.Count)))
+                return false;
+
+            count += result.Count;
+            if (result.EndOfMessage)
+                return count == expected.Length;
+        }
     }
 
     private static Task ReplyToCloseAsync(WebSocket socket, CancellationToken cancellation) =>

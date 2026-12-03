@@ -166,7 +166,7 @@ internal sealed class BroadcastWindow : IDisposable
         _render?.Abort();
     }
 
-    private bool IsActive => _window is not null || _browserFrameConsumer is not null;
+    internal bool IsActive => _window is not null || _browserFrameConsumer is not null;
 
     private void CloseNativeWindow()
     {

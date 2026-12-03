@@ -251,11 +251,7 @@ internal sealed class SpectrumEnvelope(SpectrumAnalyzer analyzer)
         }
         else
         {
-            if (gain != currentGain && targetAt != 0)
-            {
-                AdvanceTo(now);
-                SetTargets(currentGain);
-            }
+            var previousGain = anchorAt == 0 ? currentGain : gain;
             while (analyzer.TryReadNext(nextDetail, ref sequence, now, out var timestamp))
             {
                 if (anchorAt == 0)
@@ -264,12 +260,18 @@ internal sealed class SpectrumEnvelope(SpectrumAnalyzer analyzer)
                     anchorAt = timestamp - Stopwatch.Frequency / 30;
                     targetAt = anchorAt;
                     nextDetail.AsSpan().CopyTo(detail);
-                    SetTargets(currentGain);
+                    SetTargets(previousGain);
                 }
 
                 AdvanceTo(timestamp);
                 targetAt = timestamp;
                 nextDetail.AsSpan().CopyTo(detail);
+                SetTargets(previousGain);
+            }
+
+            if (previousGain != currentGain && targetAt != 0)
+            {
+                AdvanceTo(now);
                 SetTargets(currentGain);
             }
         }

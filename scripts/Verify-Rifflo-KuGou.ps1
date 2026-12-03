@@ -24,6 +24,8 @@ $EvidenceDirectory = Resolve-VerificationFilePath $EvidenceDirectory
 New-Item -ItemType Directory -Path $EvidenceDirectory -Force | Out-Null
 $manifestPath = Join-Path $EvidenceDirectory 'run.json'
 $trial = $null
+$startDirectory = $null
+$startSucceeded = $false
 $script:rifflo = $null
 $script:edge = $null
 $script:edgeIds = @()
@@ -448,23 +450,22 @@ try {
         if (!(Test-MediumToken $kugouToken) -or $kugouToken.sessionId -ne $shellToken.sessionId -or $kugouToken.userSid -ne $shellToken.userSid) {
             throw 'Start KuGou with standard privileges in the current interactive session and run Start as that same Windows account.'
         }
-        $temp = Join-Path ([IO.Path]::GetTempPath()) ('RiffloKuGou-' + [Guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory -Path $temp | Out-Null
-        Invoke-PlaybackFixtureExecutable --generate-kugou $temp
+        $startDirectory = Join-Path ([IO.Path]::GetTempPath()) ('RiffloKuGou-' + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $startDirectory | Out-Null
+        Invoke-PlaybackFixtureExecutable --generate-kugou $startDirectory
         if ($LASTEXITCODE -ne 0) { throw 'Tone generation failed.' }
-        $script:settingsPath = Join-Path $temp 'settings.json'
-        $script:diagPath = Join-Path $temp 'diagnostics.json'
+        $script:settingsPath = Join-Path $startDirectory 'settings.json'
+        $script:diagPath = Join-Path $startDirectory 'diagnostics.json'
         $preferredSource = if ($UseAutomaticSelection) { '' } else { 'kugou' }
         @{ preferredSource = $preferredSource; showArtist = $true; textWidth = 600 } |
             ConvertTo-Json | Set-Content -LiteralPath $script:settingsPath -Encoding utf8
         $Mode = 'Edge'
         $script:rifflo = Start-Rifflo
         $trial = [pscustomobject]@{
-            tempDirectory = $temp; kugouPath = $kg.Path; releasePath = $script:exe
+            tempDirectory = $startDirectory; kugouPath = $kg.Path; releasePath = $script:exe
             releaseExecutionLevel = $executionLevel
             releasePid = $script:rifflo.Id; releaseStartedUtc = $script:rifflo.StartTime.ToUniversalTime().ToString('O')
         }
-        Save-Evidence 'run.json' $trial
         $tokens = @{ shell = $shellToken; rifflo = Get-Integrity $script:rifflo.Id; kugou = $kugouToken }
         Wait-Observation 'diagnostics from the isolated Rifflo process' { Get-LiveDiagnostics } { $true } | Out-Null
         $os = Get-CimInstance Win32_OperatingSystem
@@ -490,7 +491,15 @@ try {
             $tokens.rifflo.imagePath -ieq $script:exe
         Add-Assertion 'Rifflo matches the selected release and its execution level while KuGou runs at medium integrity in the same session' `
             $verifiedEnvironment $tokens
-        if ($verifiedEnvironment) { $script:ownedProcesses.Clear() }
+        if ($verifiedEnvironment) {
+            $manifestDraft = '.run-' + [Guid]::NewGuid().ToString('N') + '.tmp'
+            try {
+                Save-Evidence $manifestDraft $trial
+                [IO.File]::Move((Join-Path $EvidenceDirectory $manifestDraft), $manifestPath)
+            } finally { [IO.File]::Delete((Join-Path $EvidenceDirectory $manifestDraft)) }
+            $startSucceeded = $true
+            $script:ownedProcesses.Clear()
+        }
     } else {
         $trial = Read-JsonSnapshot $manifestPath
         if (!$trial) { throw 'Run the Start phase first.' }
@@ -579,8 +588,13 @@ try {
     for ($index = $script:ownedProcesses.Count - 1; $index -ge 0; $index--) {
         Stop-TestProcess $script:ownedProcesses[$index]
     }
-    if ($Phase -eq 'Finish' -and $trial -and (!$script:rifflo -or $script:rifflo.HasExited)) {
-        $temp = [IO.Path]::GetFullPath($trial.tempDirectory)
+    $cleanupDirectory = if ($Phase -eq 'Finish' -and $trial) {
+        $trial.tempDirectory
+    } elseif ($Phase -eq 'Start' -and !$startSucceeded) {
+        $startDirectory
+    }
+    if ($cleanupDirectory -and (!$script:rifflo -or $script:rifflo.HasExited)) {
+        $temp = [IO.Path]::GetFullPath($cleanupDirectory)
         $tempRoot = [IO.Path]::GetTempPath().TrimEnd([IO.Path]::DirectorySeparatorChar)
         if ((Split-Path $temp -Parent) -eq $tempRoot -and (Split-Path $temp -Leaf) -match '^RiffloKuGou-[a-f0-9]{32}$') {
             if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse }

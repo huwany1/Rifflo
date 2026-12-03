@@ -22,6 +22,7 @@ internal static class SettingsInstanceIdentityChecks
 
             CheckOrdinaryCaseFolding(temporary.FullName, ordinary);
             CheckLiteralDirectorySuffixes(temporary.FullName);
+            CheckDeviceNamedParentDirectory(temporary.FullName, ordinary);
 
             var sensitive = Directory.CreateDirectory(Path.Join(temporary.FullName, "Sensitive")).FullName;
             if (!SetCaseSensitivity(sensitive, enabled: true))
@@ -120,6 +121,7 @@ internal static class SettingsInstanceIdentityChecks
             var profile = SettingsStore.ResolveCurrentUserPath(Path.Join(literalDirectory, "Profile.json"));
             var extendedProfile = @"\\?\" + profile;
             var deviceProfile = SettingsStore.ResolveCurrentUserPath(@"\\.\" + profile);
+            var ntProfile = SettingsStore.ResolveCurrentUserPath(@"\??\" + profile);
             var expected = AppSettings.Defaults with { FontSize = 31 };
             var store = new SettingsStore(saveThroughDevicePath ? deviceProfile : profile);
             var name = SettingsInstanceIdentity.Get(profile, originalPath).Name;
@@ -137,6 +139,11 @@ internal static class SettingsInstanceIdentityChecks
                     SettingsInstanceIdentity.Get(extendedProfile, originalPath).Name == name &&
                     SettingsInstanceIdentity.Get(deviceProfile, originalPath).Name == name,
                     "The literal directory's instance name must survive saving and match its extended alias.");
+                var ntStore = new SettingsStore(ntProfile);
+                var updated = expected with { FontSize = 33 };
+                Require(ntStore.Load() == expected && ntStore.Save(updated) && store.Load() == updated &&
+                    originalStore.Load() == original && SettingsInstanceIdentity.Get(ntProfile, originalPath).Name == name,
+                    "The NT-style extended path must load and save the same profile in the literal directory.");
             }
             finally
             {
@@ -147,6 +154,35 @@ internal static class SettingsInstanceIdentityChecks
         }
 
         Console.WriteLine("PASS  Settings instance names preserve literal directory names ending in spaces");
+    }
+
+    private static void CheckDeviceNamedParentDirectory(string directory, string defaultPath)
+    {
+        var parent = Path.Join(directory, "NUL");
+        var extendedParent = @"\\?\" + parent;
+        var path = Path.Join(parent, "Profile.json");
+        var extendedPath = Path.Join(extendedParent, "Profile.json");
+        var ordinaryStore = new SettingsStore(path);
+        var extendedStore = new SettingsStore(extendedPath);
+        var name = SettingsInstanceIdentity.Get(path, defaultPath).Name;
+        try
+        {
+            var expected = AppSettings.Defaults with { FontSize = 29 };
+            Require(ordinaryStore.Save(expected) && extendedStore.Load() == expected,
+                "A DOS device name inside the settings path must be created and used as a directory.");
+            var updated = expected with { FontSize = 30 };
+            Require(extendedStore.Save(updated) && ordinaryStore.Load() == updated &&
+                SettingsInstanceIdentity.Get(path, defaultPath).Name == name &&
+                SettingsInstanceIdentity.Get(extendedPath, defaultPath).Name == name,
+                "Ordinary and extended paths must keep the same profile after saving through either spelling.");
+        }
+        finally
+        {
+            if (Directory.Exists(extendedParent))
+                Directory.Delete(extendedParent, recursive: true);
+        }
+
+        Console.WriteLine("PASS  Settings paths can save through a directory with a DOS device name");
     }
 
     private static bool SetCaseSensitivity(string path, bool enabled)

@@ -148,6 +148,10 @@ internal sealed class OverlayWindow : Window
     {
         switch (message)
         {
+            case DesktopWindow.ShowWindow when wParam != 0 && lParam == 0:
+                // WPF has measured the content at this point and the HWND is still hidden.
+                Place(beforeShow: true);
+                break;
             case DesktopWindow.MouseActivate:
                 handled = true;
                 return DesktopWindow.NoActivate;
@@ -176,7 +180,7 @@ internal sealed class OverlayWindow : Window
 
     private WorkArea? FindSavedArea() => _position is { } position ? DesktopWindow.FindWorkArea(position) : null;
 
-    private void Place()
+    private void Place(bool beforeShow = false)
     {
         if (!IsVisible || _handle == 0)
             return;
@@ -192,13 +196,25 @@ internal sealed class OverlayWindow : Window
             return;
 
         var savedArea = FindSavedArea();
-        LimitLayout(savedArea ?? primary, reserveDefaultMargin: savedArea is null);
+        var area = savedArea ?? primary;
+        LimitLayout(area, reserveDefaultMargin: savedArea is null);
+        if (beforeShow)
+            UpdateLayout();
         if (ActualWidth <= 0 || ActualHeight <= 0)
             return;
 
         var placement = PlacementMath.Resolve(_position, savedArea, primary, ActualWidth, ActualHeight);
+        if (beforeShow && VisualTreeHelper.GetDpi(this).PixelsPerInchX != area.Dpi)
+        {
+            // Place the whole frame on the target monitor so Windows applies its DPI
+            // even when the current physical size would straddle both monitors.
+            DesktopWindow.MoveAndResize(_handle, placement.Position.X, placement.Position.Y,
+                PlacementMath.ToPixels(ActualWidth, area.Dpi), PlacementMath.ToPixels(ActualHeight, area.Dpi));
+            UpdateLayout();
+            placement = PlacementMath.Resolve(_position, savedArea, primary, ActualWidth, ActualHeight);
+        }
         MoveTo(placement.Position);
-        if (placement.Recovered)
+        if (placement.Recovered && !beforeShow)
         {
             _position = null;
             PositionInvalidated?.Invoke();

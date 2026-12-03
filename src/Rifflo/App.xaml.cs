@@ -7,11 +7,11 @@ namespace Rifflo;
 
 public partial class App : Application
 {
-    private static readonly TimeSpan InstanceExitWait = TimeSpan.FromSeconds(8);
-    private static readonly TimeSpan InstanceExitPollInterval = TimeSpan.FromMilliseconds(100);
+    private static readonly TimeSpan InstanceBusyWait = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan InstanceBusyPollInterval = TimeSpan.FromMilliseconds(100);
     private Mutex? _mutex;
     private EventWaitHandle? _showSettings;
-    private EventWaitHandle? _instanceExiting;
+    private EventWaitHandle? _instanceBusy;
     private RegisteredWaitHandle? _settingsWait;
     private AppController? _controller;
     private bool _ownsMutex;
@@ -31,32 +31,12 @@ public partial class App : Application
         var defaultSettingsPath = SettingsStore.DefaultPath;
         var (instanceName, trayName) = SettingsInstanceIdentity.Get(settingsPath, defaultSettingsPath);
         _showSettings = new EventWaitHandle(false, EventResetMode.AutoReset, instanceName + ".Settings");
-        _instanceExiting = new EventWaitHandle(false, EventResetMode.ManualReset, instanceName + ".Exiting");
-        _mutex = new Mutex(initiallyOwned: true, instanceName, out _ownsMutex);
-        if (!_ownsMutex)
-            _ownsMutex = TryAcquireInstance(_mutex, TimeSpan.Zero);
-        var waitStarted = Stopwatch.GetTimestamp();
-        while (!_ownsMutex && _instanceExiting.WaitOne(0))
-        {
-            if (Stopwatch.GetElapsedTime(waitStarted) >= InstanceExitWait)
-            {
-                MessageBox.Show("Rifflo 仍在退出。退出完成后，请重新启动。", "Rifflo", MessageBoxButton.OK, MessageBoxImage.Information);
-                Shutdown(1);
-                return;
-            }
-
-            // Another waiting launch can take ownership and start accepting activation requests.
-            _ownsMutex = TryAcquireInstance(_mutex, InstanceExitPollInterval);
-        }
-
-        if (!_ownsMutex)
-        {
-            _showSettings.Set();
-            Shutdown();
+        // Keep the original event name for handoff from earlier versions.
+        _instanceBusy = new EventWaitHandle(true, EventResetMode.ManualReset, instanceName + ".Exiting");
+        _mutex = new Mutex(initiallyOwned: false, instanceName);
+        if (!TryClaimInstance(instanceName, _mutex, _instanceBusy, _showSettings))
             return;
-        }
 
-        _instanceExiting.Reset();
         var store = new SettingsStore(settingsPath);
         var settings = LoadSettings(store);
         if (settings is null)
@@ -74,11 +54,51 @@ public partial class App : Application
                 Dispatcher.InvokeAsync(() => _controller?.ShowSettings());
         }, null, Timeout.Infinite, executeOnlyOnce: false);
         _controller.Start();
+        ClearInstanceBusy();
     }
 
-    internal void SignalInstanceExit() => _instanceExiting?.Set();
+    internal void SignalInstanceBusy() => _instanceBusy?.Set();
 
-    internal void CancelInstanceExit() => _instanceExiting?.Reset();
+    internal void ClearInstanceBusy() => _instanceBusy?.Reset();
+
+    private bool TryClaimInstance(string name, Mutex owner, EventWaitHandle busy, EventWaitHandle activation)
+    {
+        using var handoff = new Mutex(initiallyOwned: false, name + ".Handoff");
+        var waitStarted = Stopwatch.GetTimestamp();
+        var activated = false;
+        while (!activated && Stopwatch.GetElapsedTime(waitStarted) < InstanceBusyWait)
+        {
+            if (!TryAcquireMutex(handoff, InstanceBusyPollInterval))
+                continue;
+
+            try
+            {
+                // A ready event can outlive a terminated owner while launches already have it open.
+                // A new owner must publish its startup state before another launch can send activation.
+                if (TryAcquireMutex(owner, TimeSpan.Zero))
+                {
+                    _ownsMutex = true;
+                    busy.Set();
+                    return true;
+                }
+
+                if (!busy.WaitOne(0))
+                {
+                    activation.Set();
+                    activated = true;
+                }
+            }
+            finally { handoff.ReleaseMutex(); }
+
+            if (!activated)
+                Thread.Sleep(InstanceBusyPollInterval);
+        }
+
+        if (!activated)
+            MessageBox.Show("Rifflo 正在启动或退出。请稍后重新启动。", "Rifflo", MessageBoxButton.OK, MessageBoxImage.Information);
+        Shutdown(activated ? 0 : 1);
+        return false;
+    }
 
     private static AppSettings? LoadSettings(SettingsStore store)
     {
@@ -95,7 +115,7 @@ public partial class App : Application
         }
     }
 
-    private static bool TryAcquireInstance(Mutex mutex, TimeSpan timeout)
+    private static bool TryAcquireMutex(Mutex mutex, TimeSpan timeout)
     {
         try { return mutex.WaitOne(timeout); }
         catch (AbandonedMutexException) { return true; }
@@ -104,7 +124,7 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs args)
     {
         if (_ownsMutex)
-            SignalInstanceExit();
+            SignalInstanceBusy();
         _settingsWait?.Unregister(null);
         try { _controller?.Dispose(); }
         finally
@@ -113,7 +133,7 @@ public partial class App : Application
             if (_ownsMutex)
                 _mutex?.ReleaseMutex();
             _mutex?.Dispose();
-            _instanceExiting?.Dispose();
+            _instanceBusy?.Dispose();
             _showSettings?.Dispose();
             base.OnExit(args);
         }

@@ -11,11 +11,18 @@ using PlaybackStatus = Windows.Media.Control.GlobalSystemMediaTransportControlsS
 var tests = new (string Name, Func<Task> Check)[]
 {
     ("A replacement wrapper can cancel metadata while the old wrapper is blocked", CheckReplacementMetadataCancellation),
+    ("A detached wrapper's deferred metadata cancellation runs when its earlier cancellation returns", CheckDetachedMetadataCancellation),
+    ("The same native wrapper serializes metadata cancellation after reattachment", MetadataCancellationChecks.SerializeAfterReattachment),
+    ("Detached metadata cancellation backlog is bounded and yields to current registrations", MetadataCancellationChecks.BoundDetachedBacklog),
     ("Edge ownership revalidation reconnects after the public session list read fails", () => EdgeProbeChecks.ReconnectAfterPublicManagerReadFails(readSessions: true)),
     ("Edge ownership revalidation reconnects after the public current session read fails", () => EdgeProbeChecks.ReconnectAfterPublicManagerReadFails(readSessions: false)),
     ("Edge ownership checks playback on a separately projected current session", EdgeProbeChecks.VerifyProjectedPublicCurrentPlayback),
     ("Edge ownership revalidation recovers a failed playback read without a playback notification", EdgeProbeChecks.RecoverPlaybackReadWithoutNotification),
     ("An Edge list conflict can clear while a different app is current", EdgeProbeChecks.RecoverUniquePublicListWhenNotCurrent),
+    ("A missing Edge wrapper blocks process fallback even with an unidentified session in the fresh list", EdgeProbeChecks.RejectMissingPublicWrapperInIncompleteList),
+    ("A missing Edge wrapper blocks fallback while both private probe slots are busy", EdgeProbeChecks.RejectMissingPublicWrapperWhileBothPrivateSlotsBlocked),
+    ("A blocked public Edge read revokes fallback and does not stall switching players", EdgeProbeChecks.SwitchWhilePublicAndPrivateReadsAreBlocked),
+    ("A private Edge result waiting on a public read cannot block disposal", EdgeProbeChecks.DisposeWhilePrivateResultAwaitsPublicCheck),
     ("A session list change restores a missed playback subscription and state", () => CheckSessionSubscriptionRecovery(missedPlayback: true)),
     ("A session list change restores a missed properties subscription and caption", () => CheckSessionSubscriptionRecovery(missedPlayback: false)),
     ("An unchanged session list can recover a missed playback subscription", () => SessionRecoveryChecks.RecoverSubscriptionWithoutSessionChange(missedPlayback: true)),
@@ -25,6 +32,8 @@ var tests = new (string Name, Func<Task> Check)[]
     ("Periodic Edge metadata reads preserve a matching owner until the properties change", EdgeProbeChecks.KeepOwnerWhilePollingUnchangedMetadata),
     ("A media source ID can recover without another provider notification", SessionRecoveryChecks.RecoverSourceWithoutSessionChange),
     ("Automatic current selection distinguishes a closed registration from an open session", SessionRecoveryChecks.ProjectCurrentAcrossClosedSessions),
+    ("A closed registration does not interrupt the only open session across wrapper replacement", SessionRecoveryChecks.ReplaceWrapperAcrossClosedSessions),
+    ("A registration that reopened before its playback event makes wrapper replacement ambiguous", SessionRecoveryChecks.ReplaceWrapperAfterUnannouncedReopen),
     ("A reopened session reads fresh properties and ignores metadata from before closing", SessionRecoveryChecks.ReopenWithFreshMetadata),
     ("Learning a media source ID preserves its ongoing pause", SessionRecoveryChecks.RecoveringSourcePreservesPause),
     ("An unnamed Edge competitor is reevaluated after pause or source recovery", SessionRecoveryChecks.ReclassifyUnidentifiedEdgeCompetitor),
@@ -1007,6 +1016,55 @@ static async Task CheckReplacementMetadataCancellation()
     {
         releaseOldCancellation.TrySetResult();
         oldRead.TryComplete(new("Obsolete track"));
+        first.TryComplete(new("Obsolete track"));
+        second.TryComplete(new("Obsolete track"));
+    }
+}
+
+static async Task CheckDetachedMetadataCancellation()
+{
+    var firstCancellationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var releaseFirstCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var secondCancellationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var first = new Operation<Properties> { OnCancel = () =>
+    {
+        firstCancellationEntered.TrySetResult();
+        releaseFirstCancellation.Task.GetAwaiter().GetResult();
+    } };
+    var second = new Operation<Properties> { OnCancel = () => secondCancellationEntered.TrySetResult() };
+    var selected = new Session("Original track");
+    var replacement = new Session("Replacement track");
+    await using var fixture = new Fixture(selected);
+
+    try
+    {
+        await fixture.Start();
+        await fixture.WaitFor(state => state.Title == "Original track");
+        selected.ChangeMetadata(first);
+        await first.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        selected.ChangeMetadata(second);
+        await firstCancellationEntered.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(4));
+
+        fixture.SessionManager.Current = replacement;
+        fixture.SessionManager.GetSessionList = () => [replacement];
+        fixture.SessionManager.NotifySessions();
+        await fixture.WaitFor(state => state.Title == "Replacement track");
+        Require(second.CancelCalls == 0, "The detached wrapper must still serialize its cancellation calls.");
+
+        releaseFirstCancellation.TrySetResult();
+        Require(await Task.WhenAny(secondCancellationEntered.Task, Task.Delay(4000)) == secondCancellationEntered.Task,
+            "The detached wrapper's deferred cancellation should start once its first cancellation returns.");
+        first.Complete(new("Obsolete track"));
+        second.Complete(new("Obsolete track"));
+        replacement.ChangeMetadata(Ready("Current track"));
+        await fixture.WaitFor(state => state.Title == "Current track");
+        Require(first.CancelCalls == 1 && second.CancelCalls == 1 && !fixture.ObservedObsoleteTrack,
+            "Cancel each retired operation once without applying results from its detached wrapper.");
+    }
+    finally
+    {
+        releaseFirstCancellation.TrySetResult();
         first.TryComplete(new("Obsolete track"));
         second.TryComplete(new("Obsolete track"));
     }

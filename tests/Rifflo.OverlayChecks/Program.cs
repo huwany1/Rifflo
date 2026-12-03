@@ -51,6 +51,11 @@ internal static class Program
             BroadcastRenderingChecks.CapturePublishedChromaFrames(assembly, releaseDirectory);
             return;
         }
+        if (args is ["--broadcast-release-demand", var releaseAssembly])
+        {
+            BroadcastDemandChecks.Run(releaseAssembly);
+            return;
+        }
         Require(args.Length == 0, "Usage: Rifflo.OverlayChecks [--rendering-smoke default|software | --broadcast-rendering | --obs-rendering | --obs-fixture <port> <directory> <white|asymmetric> <1|0.5> <static|30|60>]");
 
         CheckFrameCadence();
@@ -63,6 +68,7 @@ internal static class Program
         CheckMarqueePixels();
         CheckTrackRevision();
         CheckLayout();
+        OverlayPlacementChecks.Run();
         CheckDefaultMarginOnNarrowScreen();
         CheckTallCaptionWorkArea();
         CheckSpectrumDrawing();

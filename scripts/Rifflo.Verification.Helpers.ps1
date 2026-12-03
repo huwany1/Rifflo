@@ -157,7 +157,8 @@ function Start-PlaybackFixtureExecutable([string[]]$ArgumentList) {
 function Start-PlaybackFixture([string]$Slot) {
     $command = Join-Path $script:tempDir "$Slot.json"
     $status = Join-Path $script:tempDir "$Slot.status.json"
-    Remove-Item -LiteralPath $status -ErrorAction SilentlyContinue
+    [IO.File]::Delete($command)
+    [IO.File]::Delete($status)
     $aumid = "Rifflo.Verification.$Slot"
     $process = Register-TestProcess (Start-PlaybackFixtureExecutable @("`"$command`"", $aumid, "RiffloFixture$Slot"))
     [pscustomobject]@{ process = $process; aumid = $aumid; command = $command; status = $status }

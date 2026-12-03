@@ -24,6 +24,7 @@ var tests = new (string Name, Action Check)[]
     ("PCM, Hann FFT and low/high logarithmic band separation", CheckBands),
     ("Silence, packet gap decay, and bounded steady capture allocations", CheckSilence),
     ("Timed live spectrum has equal attack and decay at 30/60 FPS and after a UI stall", CheckLiveFrameRate),
+    ("A sensitivity change preserves elapsed spectrum changes across skipped frames", AudioMonitorChecks.SensitivityAfterSkippedFrames),
     ("Silent and very quiet packets establish live health, with same-source reuse", () => AudioMonitorChecks.PacketHealth().GetAwaiter().GetResult()),
     ("First and sustained packet loss fall back and recover on silent packets", () => AudioMonitorChecks.NoPacketsAndRecovery().GetAwaiter().GetResult()),
     ("Opt-in audio ownership evidence preserves matcher decisions and bounds the snapshot", AudioOwnershipChecks.OwnershipEvidence),
@@ -40,6 +41,7 @@ var tests = new (string Name, Action Check)[]
     ("A changed Edge owner revokes samples even when all caption and public session fields stay the same", () => AudioMonitorChecks.BrowserOwnerChangesWithSameMedia().GetAwaiter().GetResult()),
     ("Edge process replacement rejects late packets and FFT history, then reconnects with new audio", () => AudioMonitorChecks.BrowserPidReuseRecovery().GetAwaiter().GetResult()),
     ("An inactive audio session drops buffered samples while retaining its recorder", () => AudioMonitorChecks.InactiveSessionClearsBufferedAudio().GetAwaiter().GetResult()),
+    ("A replacement audio session clears old samples on a retained recorder", () => AudioMonitorChecks.ReplacedSessionClearsBufferedAudio().GetAwaiter().GetResult()),
     ("A same-session transition gates samples, clears FFT history and preserves the recorder", () => AudioMonitorChecks.SameSessionTransition().GetAwaiter().GetResult()),
     ("Timeout, pause and changes in ownership or availability revoke a retained recorder", () => AudioMonitorChecks.TransitionRevocation().GetAwaiter().GetResult()),
     ("Diagnostic snapshots replace valid long filenames and recover after a sharing violation", DiagnosticWriterChecks.WritesValidLongFileNames),
@@ -49,7 +51,8 @@ var tests = new (string Name, Action Check)[]
     ("Old settings upgrade and invalid fields recover independently", CheckSettingsCompatibility),
     ("Settings distinguish players with the same short name and retain unavailable preferences", CheckPreferredSourceLabels),
     ("Outputs default off and round-trip independently of live spectrum capture", CheckBroadcastCaptureSettings),
-    ("OBS loopback page, frame backpressure, and same-address reconnect", () => ObsBrowserSourceChecks.VerifyAsync().GetAwaiter().GetResult())
+    ("OBS loopback page, frame backpressure, and same-address reconnect", () => ObsBrowserSourceChecks.VerifyAsync().GetAwaiter().GetResult()),
+    ("OBS WebSocket fragmented control messages", () => ObsFragmentedMessageChecks.VerifyAsync().GetAwaiter().GetResult())
 };
 
 int failed = 0;

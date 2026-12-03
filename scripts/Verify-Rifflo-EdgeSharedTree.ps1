@@ -179,11 +179,6 @@ try {
         [pscustomobject]@{ closed = !((Invoke-RestMethod "http://127.0.0.1:$port/json/list" -NoProxy -TimeoutSec 3) | Where-Object id -EQ $highPage.id) }
     } { param($s) $s.closed } 10 | Out-Null
     Read-Phase 'competitor-closed' $lowPage $null
-    $restored = Wait-Diagnostics 'same low Edge source and process return to quiet-high-band live capture' {
-        param($s) $s.processId -eq $script:rifflo.Id -and $s.source -eq $selected.sourceAppUserModelId -and
-            $s.spectrumMode -eq 'Live' -and $s.captureRunning -and $s.bands[8] -gt 0.1 -and $s.bands[27] -lt 0.03
-    } 15
-    Save-Evidence 'restored.json' $restored
 
     $rawSamples = @(Get-Content -LiteralPath $raw | ForEach-Object { $_ | ConvertFrom-Json })
     if (@($rawSamples | Where-Object { $_.stopwatchFrequency -ne [Diagnostics.Stopwatch]::Frequency }).Count -gt 0) {
@@ -223,6 +218,11 @@ try {
         Write-Warning 'UNVERIFIED: Edge did not sustain both audible pages with distinct Windows media registrations.'
         exit 2
     } else {
+        $restored = Wait-Diagnostics 'same low Edge source and process return to quiet-high-band live capture' {
+            param($s) $s.processId -eq $script:rifflo.Id -and $s.source -eq $selected.sourceAppUserModelId -and
+                $s.spectrumMode -eq 'Live' -and $s.captureRunning -and $s.bands[8] -gt 0.1 -and $s.bands[27] -lt 0.03
+        } 15
+        Save-Evidence 'restored.json' $restored
         $unexpected = @($concurrentSamples | Where-Object {
             $_.rifflo.source -ne $selected.sourceAppUserModelId -or $_.rifflo.spectrumMode -ne 'AutomaticPreset' -or
             $_.rifflo.spectrumReason -ne 'AmbiguousSource' -or $_.rifflo.captureRunning -or

@@ -233,6 +233,70 @@ internal static class SessionRecoveryChecks
             "The reopened registration must use only its current metadata, including after the retiring read returns.");
     }
 
+    internal static async Task ReplaceWrapperAcrossClosedSessions()
+    {
+        var original = new Session("Original track");
+        var closed = new Session("Closed track") { Status = PlaybackStatus.Closed };
+        var pending = new Operation<Properties>();
+        var replacement = new Session("") { InitialMetadata = pending };
+        await using var fixture = new Fixture(original, closed);
+        await fixture.Start();
+        await fixture.WaitFor(state => state is { IsPlaying: true, Title: "Original track" });
+        var originalId = fixture.State.SessionId;
+
+        try
+        {
+            var replacementProcessed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int currentReads = 0;
+            fixture.SessionManager.GetCurrent = () =>
+            {
+                if (++currentReads == 2)
+                    replacementProcessed.TrySetResult();
+                return replacement;
+            };
+            fixture.SessionManager.GetSessionList = () => [replacement];
+            fixture.SessionManager.NotifySessions();
+            fixture.SessionManager.ChangeCurrent(replacement);
+            await pending.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await replacementProcessed.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Require(fixture.State is { IsPlaying: true, Title: "Original track", AudioEligible: true } &&
+                fixture.State.SessionId == originalId,
+                "A replacement for the sole open registration should keep its session and current caption while reading metadata.");
+
+            pending.Complete(new("New track"));
+            await fixture.WaitFor(state => state is { IsPlaying: true, Title: "New track" });
+            Require(fixture.State.SessionId == originalId, "The next track should still belong to the same session.");
+        }
+        finally { pending.TryComplete(new("New track")); }
+    }
+
+    internal static async Task ReplaceWrapperAfterUnannouncedReopen()
+    {
+        var original = new Session("Original track");
+        var closed = new Session("Closed track") { Status = PlaybackStatus.Closed };
+        var pending = new Operation<Properties>();
+        var replacement = new Session("") { InitialMetadata = pending };
+        await using var fixture = new Fixture(original, closed);
+        await fixture.Start();
+        await fixture.WaitFor(state => state is { IsPlaying: true, Title: "Original track" });
+        var originalId = fixture.State.SessionId;
+
+        try
+        {
+            // The list notification arrives before any playback notification for the reopened wrapper.
+            closed.Status = PlaybackStatus.Playing;
+            fixture.SessionManager.Current = replacement;
+            fixture.SessionManager.GetSessionList = () => [replacement];
+            fixture.SessionManager.NotifySessions();
+            await pending.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            pending.Complete(new("Reopened track"));
+            await fixture.WaitFor(state => state is { IsPlaying: true, Title: "Reopened track" });
+            Require(fixture.State.SessionId != originalId,
+                "Both old same-source handles now report Playing, so the replacement cannot reuse the first identity.");
+        }
+        finally { pending.TryComplete(new("Reopened track")); }
+    }
+
     internal static async Task ReclassifyUnidentifiedEdgeCompetitor()
     {
         const string edge = "MSEdge";

@@ -27,6 +27,7 @@ if ($Mode -eq 'EdgeSharedTree') {
 }
 
 . (Join-Path $PSScriptRoot 'Rifflo.Verification.Helpers.ps1')
+if ($Mode -eq 'UI') { . (Join-Path $PSScriptRoot 'Rifflo.Verification.Lifecycle.ps1') }
 if ($Mode -in 'Overlay', 'Spectrum', 'Broadcast') { . (Join-Path $PSScriptRoot 'Rifflo.Verification.Appearance.ps1') }
 if ($Mode -in 'UI', 'Broadcast') { . (Join-Path $PSScriptRoot 'Rifflo.Verification.Placement.ps1') }
 if ($Mode -eq 'Spectrum') { . (Join-Path $PSScriptRoot 'Rifflo.Verification.Spectrum.ps1') }
@@ -644,6 +645,8 @@ function Test-SessionEndWhilePlaying([string]$EventTracePath) {
 }
 
 function Invoke-DesktopVerification {
+    Invoke-RiffloStartupCancellationVerification
+    Invoke-RiffloInterruptedHandoffVerification
     $name = Get-IsolatedInstanceName
     $sessionEndTrace = Join-Path $script:tempDir 'session-end-events.jsonl'
     $script:rifflo = Start-RiffloAfterInstanceHandoff $name $sessionEndTrace

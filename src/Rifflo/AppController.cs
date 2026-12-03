@@ -183,7 +183,7 @@ internal sealed class AppController : IDisposable
             return;
 
         // A second launch must wait until saving and any exit confirmation finish.
-        _application.SignalInstanceExit();
+        _application.SignalInstanceBusy();
         try
         {
             SaveSettings();
@@ -196,7 +196,7 @@ internal sealed class AppController : IDisposable
         finally
         {
             if (!_disposed)
-                _application.CancelInstanceExit();
+                _application.ClearInstanceBusy();
         }
 
         _real.SetShown(false);
@@ -359,7 +359,7 @@ internal sealed class AppController : IDisposable
 
     private void BandsAvailable() => FromWorker(() =>
     {
-        if (!HasPendingTrack && _spectrum.Mode == SpectrumMode.Live && (_real.IsVisible || _broadcast is not null))
+        if (!HasPendingTrack && _spectrum.Mode == SpectrumMode.Live && (_real.IsVisible || _broadcast?.IsActive == true))
             SetSpectrumFramesRunning(true);
     });
 
@@ -426,7 +426,7 @@ internal sealed class AppController : IDisposable
             EndPauseTail();
         var playing = _track.IsPlaying;
         var (showReal, showPreview) = OverlayPlayback.Resolve(_track, _pauseStartedAt.HasValue, _manuallyHidden, SettingsVisible);
-        var hidePlaybackSpectrum = _manuallyHidden && _broadcast is null;
+        var hidePlaybackSpectrum = _manuallyHidden && _broadcast?.IsActive != true;
         if (!_track.IsTransition || !MatchesRequestedTrack || !SpectrumPresentation.CaptureEnabled(_settings, _track, hidePlaybackSpectrum))
             ReconcileAudio(SpectrumPresentation.WantsCapture(_settings, _track, playing, hidePlaybackSpectrum));
 
@@ -826,12 +826,14 @@ internal sealed class AppController : IDisposable
         _broadcastRetry.Interval = TimeSpan.FromMilliseconds(_nextBroadcastRetryMilliseconds);
         _nextBroadcastRetryMilliseconds = Math.Min(_nextBroadcastRetryMilliseconds * 2, MaximumBroadcastRetryMilliseconds);
         _broadcastRetry.Start();
+        FromWorker(Refresh);
     }
 
     private void RetryBroadcastOutput()
     {
         _broadcastRetry.Stop();
         UpdateBroadcastOutputs();
+        Refresh();
     }
 
     private void ResetBroadcastRetry()

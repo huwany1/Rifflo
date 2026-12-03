@@ -388,6 +388,164 @@ internal static class EdgeProbeChecks
         Require(provider.Count == 2, "Checking for a unique public session must not restart private probes for a noncurrent app.");
     }
 
+    public static async Task RejectMissingPublicWrapperInIncompleteList()
+    {
+        using var provider = new Provider();
+        var edge = new Session(EdgeTitle, EdgeSource);
+        var unidentified = new Session("Other track") { FailSourceRead = true };
+        await using var fixture = new Fixture(edge);
+        await fixture.Start();
+        var initial = await provider.NextCall();
+        initial.Complete(101);
+        await fixture.WaitFor(state => state.BrowserOwner is { IsCurrent: true });
+        var owner = fixture.State.BrowserOwner!;
+
+        var retry = await provider.NextCall();
+        fixture.SessionManager.GetSessionList = () => [unidentified];
+        retry.Complete(202);
+        await fixture.WaitFor(state => state is { BrowserOwner: null, BrowserOwnerProbeStatus: "PublicEdgeSelectionChanged" });
+        Require(!owner.IsCurrent && !fixture.State.AudioEligible,
+            "The missing selected wrapper must block fallback even when another app ID cannot be read.");
+
+        fixture.SessionManager.GetSessionList = null;
+        var recovered = await provider.NextCall();
+        recovered.Complete(303);
+        await fixture.WaitFor(state => state is { AudioEligible: true, BrowserOwner: { ProcessId: 303, IsCurrent: true } });
+    }
+
+    public static async Task RejectMissingPublicWrapperWhileBothPrivateSlotsBlocked()
+    {
+        using var provider = new Provider();
+        var edge = new Session(EdgeTitle, EdgeSource);
+        var other = new Session("Known other track", "Other.Player");
+        var unidentified = new Session("Unknown other track") { FailSourceRead = true };
+        await using var fixture = new Fixture(edge, other);
+        await fixture.Start();
+        var first = await provider.NextCall();
+        fixture.SessionManager.ChangeCurrent(other);
+        await fixture.WaitFor(state => state.Source == "Other.Player");
+        fixture.SessionManager.ChangeCurrent(edge);
+        var second = await provider.NextCall();
+        await fixture.WaitFor(state => state is { Source: EdgeSource, AudioEligible: true });
+
+        try
+        {
+            fixture.SessionManager.GetSessionList = () => [other, unidentified];
+            await fixture.WaitFor(state => state is { Source: EdgeSource, AudioEligible: false, BrowserOwner: null });
+
+            fixture.SessionManager.GetSessionList = null;
+            await fixture.WaitFor(state => state is { Source: EdgeSource, AudioEligible: true, BrowserOwner: null });
+            Require(provider.Count == 2 && !first.Result.Task.IsCompleted && !second.Result.Task.IsCompleted,
+                "Public Edge eligibility must recover while both original private calls still occupy their slots.");
+        }
+        finally
+        {
+            first.Complete(101);
+            second.Complete(202);
+        }
+    }
+
+    public static async Task SwitchWhilePublicAndPrivateReadsAreBlocked()
+    {
+        using var provider = new Provider();
+        var edge = new Session(EdgeTitle, EdgeSource);
+        var other = new Session("Other track", "Other.Player");
+        await using var fixture = new Fixture(edge, other);
+        await fixture.Start();
+        var first = await provider.NextCall();
+        fixture.SessionManager.ChangeCurrent(other);
+        await fixture.WaitFor(state => state.Source == "Other.Player");
+        fixture.SessionManager.ChangeCurrent(edge);
+        var second = await provider.NextCall();
+        await fixture.WaitFor(state => state is { Source: EdgeSource, AudioEligible: true });
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int publicReads = 0;
+        fixture.SessionManager.GetSessionList = () =>
+        {
+            Interlocked.Increment(ref publicReads);
+            entered.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+            return [edge, other];
+        };
+
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await fixture.WaitFor(state => state is { Source: EdgeSource, AudioEligible: false, BrowserOwner: null });
+            fixture.SessionManager.ChangeCurrent(other);
+            await fixture.WaitFor(state => state is { Source: "Other.Player", Title: "Other track", AudioEligible: true });
+            Require(Volatile.Read(ref publicReads) == 1 && provider.Count == 2,
+                "A blocked public read occupies its only slot while switching away from Edge.");
+
+            fixture.SessionManager.ChangeCurrent(edge);
+            await fixture.WaitFor(state => state is { Source: EdgeSource, AudioEligible: false });
+            var staleEligibility = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            fixture.Monitor.Changed += ObserveEligibility;
+            fixture.SessionManager.GetSessionList = () => [other];
+            release.TrySetResult();
+            await fixture.WaitFor(state => state is { Source: EdgeSource, AudioEligible: false, BrowserOwner: null,
+                BrowserOwnerProbeStatus: "PublicEdgeSelectionChanged" });
+            Require(!staleEligibility.Task.IsCompleted,
+                "The old successful public read must not restore the previous selection's eligibility.");
+            fixture.Monitor.Changed -= ObserveEligibility;
+
+            fixture.SessionManager.GetSessionList = null;
+            await fixture.WaitFor(state => state is { Source: EdgeSource, AudioEligible: true, BrowserOwner: null });
+            Require(provider.Count == 2, "Public recovery must not increase the number of concurrent private probes.");
+
+            void ObserveEligibility(TrackState state)
+            {
+                if (state is { Source: EdgeSource, AudioEligible: true })
+                    staleEligibility.TrySetResult();
+            }
+        }
+        finally
+        {
+            release.TrySetResult();
+            first.Complete(101);
+            second.Complete(202);
+        }
+    }
+
+    public static async Task DisposeWhilePrivateResultAwaitsPublicCheck()
+    {
+        using var provider = new Provider();
+        var edge = new Session(EdgeTitle, EdgeSource);
+        await using var fixture = new Fixture(edge);
+        await fixture.Start();
+        var privateRead = await provider.NextCall();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var returned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int publicReads = 0;
+        fixture.SessionManager.GetSessionList = () =>
+        {
+            Interlocked.Increment(ref publicReads);
+            entered.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+            returned.TrySetResult();
+            return [edge];
+        };
+
+        try
+        {
+            privateRead.Complete(101);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Require(fixture.State.BrowserOwner is null, "Private audio ownership must await the fresh public read.");
+            await fixture.Monitor.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            Require(!returned.Task.IsCompleted && Volatile.Read(ref publicReads) == 1,
+                "Disposal must finish while the revalidation call still occupies its only slot.");
+
+            release.TrySetResult();
+            await returned.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Require(fixture.State.BrowserOwner is null && provider.Count == 1,
+                "A public read returned after disposal cannot apply ownership or start another probe.");
+        }
+        finally { release.TrySetResult(); }
+    }
+
     private static ConcurrentQueue<uint> ObserveOwners(Fixture fixture)
     {
         var owners = new ConcurrentQueue<uint>();
